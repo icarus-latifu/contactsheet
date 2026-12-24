@@ -9,7 +9,8 @@ Contact Sheet is a **private, single-owner visual reference gallery**: one Cloud
 ## 2. Repository layout
 
 ```
-worker.js                      # entire Worker: crypto, http, auth, gallery, curation, ingest, media, UI CSS/JS, pages, router
+worker.js                      # Worker entry: crypto, http, auth, gallery, curation, ingest, media, pages, router
+ui/gallery.js, ui/styles.js     # browser script and styles, inlined by the Worker
 schema.sql                     # D1 schema (images + FTS5 + triggers, collections, collection_items, indexes)
 wrangler.toml.example          # template; real wrangler.toml is git-ignored
 scripts/rebuild_visual_index.py# thumbnails, sprites, CLIP embeddings, visual index, upload to R2 via the Worker
@@ -18,7 +19,7 @@ README.md                      # user-facing overview, setup, roadmap
 AGENTS.md / CLAUDE.md          # this guide / pointer to it
 ```
 
-`worker.js` is a bundled artefact whose sections are marked with `// src/<name>.ts` comments (`crypto`, `http`, `auth`, `gallery`, `curation`, `ingest`, `media`, `ui-css`, `pages`, `index`). `UI_JS` (the browser script) is a single very long string literal on one line; `UI_CSS` is a template literal. Edit them carefully — a stray backtick or unescaped `\n` breaks the whole file.
+`worker.js` is a bundled artefact whose sections are marked with `// src/<name>.ts` comments (`crypto`, `http`, `auth`, `gallery`, `curation`, `ingest`, `media`, `ui-css`, `pages`, `index`). The browser script in `ui/gallery.js` is a raw template literal. Use ordinary JavaScript escapes inside it. The styles in `ui/styles.js` use a regular template literal. Wrangler bundles both imports without a separate build step.
 
 ### Verification commands
 
