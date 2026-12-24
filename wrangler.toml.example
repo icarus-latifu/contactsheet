@@ -1,0 +1,50 @@
+# Contact Sheet — Wrangler configuration template.
+#
+# Copy this file to `wrangler.toml` (which is git-ignored) and replace the
+# placeholders. Never commit a real `wrangler.toml`: it carries your D1
+# database UUID and bucket name, and is easy to leak account details through.
+
+name = "contact-sheet"
+main = "worker.js"
+compatibility_date = "2025-12-01"
+
+# D1 database. The Worker expects the binding to be called `DB`.
+# Create one with:  wrangler d1 create <YOUR_D1_DATABASE_NAME>
+# Then apply the schema: wrangler d1 execute <YOUR_D1_DATABASE_NAME> --remote --file=schema.sql
+[[d1_databases]]
+binding = "DB"
+database_name = "<YOUR_D1_DATABASE_NAME>"
+database_id = "<YOUR_D1_DATABASE_ID>"
+
+# R2 bucket for originals (`images/`), thumbnails (`thumbs/`), the visual
+# index (`visual/`) and the picture-search artefacts (`clip/`).
+# The Worker expects the binding to be called `IMAGES_BUCKET`.
+# Create one with:  wrangler r2 bucket create <YOUR_R2_BUCKET_NAME>
+[[r2_buckets]]
+binding = "IMAGES_BUCKET"
+bucket_name = "<YOUR_R2_BUCKET_NAME>"
+
+# ---------------------------------------------------------------------------
+# Secrets — set with `wrangler secret put <NAME>`; never write values here.
+#
+#   GALLERY_PASSPHRASE_HASH  Required. PBKDF2-SHA256 hash of the gallery
+#                            passphrase in the form
+#                            pbkdf2_sha256:<iterations>:<salt_hex>:<derived_key_hex>
+#                            (iterations must be an integer >= 10000, the
+#                            derived key is 256 bits = 64 hex characters).
+#                            See README.md for a one-line generator.
+#
+#   SESSION_SECRET           Required. Long random string used to HMAC-SHA256
+#                            sign the `cs_session` cookie (30-day sessions).
+#
+#   INGEST_TOKEN             Required for ingestion. Bearer token accepted by
+#                            POST /api/ingest, POST /api/check-existing,
+#                            DELETE /api/images/:id, PUT /api/visual/upload/*,
+#                            and as an alternative to the session cookie on
+#                            read-only gallery routes.
+#
+#   GALLERY_PASSPHRASE       LEGACY FALLBACK ONLY. A plaintext passphrase that
+#                            is consulted only when GALLERY_PASSPHRASE_HASH is
+#                            unset. Do not set it on new deployments; it is
+#                            slated for removal.
+# ---------------------------------------------------------------------------

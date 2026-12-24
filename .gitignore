@@ -1,0 +1,36 @@
+# Real Wrangler config (contains D1 UUID / bucket names) — use wrangler.toml.example
+wrangler.toml
+.wrangler/
+
+# Secrets and environment files
+.env*
+.dev.vars
+*secrets*.json
+
+# Visual-index working directory and its sub-folders
+.visual-work/
+originals/
+thumbs/
+emb_cache/
+models/
+out_visual/
+out_clip/
+upload_hashes.json
+
+# Local catalogue exports / scratch data
+catalogue.json
+notion-items.json
+ref-*
+
+# Images are never committed (they live in R2)
+*.png
+*.jpg
+*.jpeg
+*.webp
+
+# Tooling
+node_modules/
+venv/
+.venv/
+__pycache__/
+*.pyc
