@@ -1,0 +1,7 @@
+# Third-party imports used by scripts/rebuild_visual_index.py
+# (everything else it imports is from the Python standard library).
+numpy>=1.26
+pillow>=10.0
+onnxruntime>=1.17
+# TSNE(max_iter=...) requires scikit-learn 1.5+ (older releases only accept n_iter).
+scikit-learn>=1.5
