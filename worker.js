@@ -1,4 +1,4 @@
-import { HEADER, FACETS, TOOLBAR, DETAIL, icon } from "./ui/shell.js";
+import { MARK, HEADER, FACETS, TOOLBAR, DETAIL, icon } from "./ui/shell.js";
 import { DIALOGS } from "./ui/dialogs.js";
 import { InputError, REFERENCE_SCHEMA, REFERENCE_FIELDS, parseMetadata, parseDraft, referenceFromRow } from "./lib/references.js";
 import { insertReferences, readAtlasBatch, uploadMetadata } from "./lib/library.js";
@@ -465,19 +465,45 @@ async function handleYears(env) {
   ).all();
   return json({ years: results ?? [] });
 }
-async function handleCatalogue(env) {
-  await ensureCurationSchema(env);
+// Independent rowid windows let the browser read a large archive concurrently.
+// Unlike OFFSET, the window boundaries don't move when another tab adds an image.
+const CATALOGUE_WINDOW = 320;
+const CATALOGUE_COLUMNS = `i.id, i.title, i.visual_description, i.topic_tags, i.author_handle, i.post_text, i.post_url,
+  i.r2_key, i.width, i.height, i.post_date, i.created_at, i.liked, i.liked_at, ${REFERENCE_FIELDS}`;
+async function handleCatalogue(env, url) {
+  const part = url.searchParams.get("part");
   const db = env.DB;
-  const [members, cols, visual, clip] = await Promise.all([
-    db.prepare("SELECT collection_id, image_id FROM collection_items").all(),
+  if (part !== null && part !== "index") {
+    const start = Number(part) * CATALOGUE_WINDOW;
+    if (!/^(0|[1-9]\d*)$/.test(part) || !Number.isSafeInteger(start + CATALOGUE_WINDOW)) {
+      return badRequest("Invalid catalogue part");
+    }
+    await ensureCurationSchema(env);
+    const {results} = await db.prepare(`SELECT ${CATALOGUE_COLUMNS},
+        (SELECT json_group_array(collection_id) FROM collection_items WHERE image_id = i.id) AS boards
+      FROM images i LEFT JOIN image_references r ON r.image_id = i.id
+      WHERE i.rowid > ? AND i.rowid <= ? ORDER BY i.rowid`).bind(start, start + CATALOGUE_WINDOW).all();
+    return json({images: results.map(row => ({
+      ...toGalleryImage(row), collection_ids: JSON.parse(row.boards || "[]")
+    }))});
+  }
+  await ensureCurationSchema(env);
+  const [rows, cols, visual, clip] = await Promise.all([
+    part === "index"
+      ? db.prepare("SELECT CAST((rowid - 1) / ? AS INTEGER) AS part, COUNT(*) AS size FROM images GROUP BY part ORDER BY part")
+          .bind(CATALOGUE_WINDOW).all()
+      : db.prepare("SELECT collection_id, image_id FROM collection_items").all(),
     db.prepare(`SELECT c.id, c.name, c.description, c.created_at, c.updated_at,
       (SELECT COUNT(*) FROM collection_items ci JOIN images i ON i.id = ci.image_id WHERE ci.collection_id = c.id) AS image_count
       FROM collections c ORDER BY c.name COLLATE NOCASE ASC, c.created_at ASC`).all(),
     env.IMAGES_BUCKET.head("visual/index.json").catch(() => null),
     env.IMAGES_BUCKET.head("clip/manifest.json").catch(() => null)
   ]);
+  if (part === "index") {
+    return json({collections: cols.results, visual: !!visual, pictures: !!clip, parts: rows.results});
+  }
   const memberships = new Map();
-  for (const m of members.results) {
+  for (const m of rows.results) {
     if (!memberships.has(m.image_id)) memberships.set(m.image_id, []);
     memberships.get(m.image_id).push(m.collection_id);
   }
@@ -487,8 +513,7 @@ async function handleCatalogue(env) {
   let cursor;
   const stream = new ReadableStream({
     async pull(controller) {
-      const sql = `SELECT i.id, i.title, i.visual_description, i.topic_tags, i.author_handle, i.post_text, i.post_url,
-          i.r2_key, i.width, i.height, i.post_date, i.created_at, i.liked, i.liked_at, ${REFERENCE_FIELDS}
+      const sql = `SELECT ${CATALOGUE_COLUMNS}
         FROM images i LEFT JOIN image_references r ON r.image_id = i.id
         ${cursor ? "WHERE (i.post_date,i.created_at,i.id) < (?, ?, ?)" : ""}
         ORDER BY i.post_date DESC, i.created_at DESC, i.id DESC LIMIT ?`;
@@ -1492,14 +1517,12 @@ function renderLoginPage() {
     "Sign in \xB7 Contact Sheet",
     `<main class="login-shell">
       <section class="login-card">
-        <p class="login-kicker">Private archive</p>
-        <h1 class="wordmark">Contact<br>Sheet</h1>
-        <p class="login-copy">Your private library of images, style references and prompts. Enter the gallery passphrase to continue.</p>
+        <h1 class="wordmark">Contact<br>Sheet${MARK}</h1>
         <form id="login-form">
           <label class="sr-only" for="username">Archive</label>
           <input id="username" name="username" type="text" value="contact-sheet" autocomplete="username" hidden>
           <label for="passphrase">Passphrase</label>
-          <input id="passphrase" name="passphrase" type="password" autocomplete="current-password" required>
+          <input id="passphrase" name="passphrase" type="password" autocomplete="current-password" aria-describedby="login-error" required>
           <button type="submit">Sign in</button>
           <p class="login-error" id="login-error" role="alert"></p>
         </form>
@@ -1509,18 +1532,31 @@ function renderLoginPage() {
       event.preventDefault();
       var error = document.getElementById("login-error");
       error.textContent = "";
-      var passphrase = document.getElementById("passphrase").value;
-      var response = await fetch("/api/auth/login", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        credentials: "same-origin",
-        body: JSON.stringify({ passphrase: passphrase })
-      });
-      if (!response.ok) {
-        error.textContent = "The passphrase was not accepted.";
-        return;
+      var field = document.getElementById("passphrase");
+      var button = event.currentTarget.querySelector("button");
+      if (button.disabled) return;
+      button.disabled = true;
+      button.textContent = "Signing in…";
+      try {
+        var response = await fetch("/api/auth/login", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          credentials: "same-origin",
+          body: JSON.stringify({ passphrase: field.value })
+        });
+        if (response.ok) {
+          window.location.reload();
+          return;
+        }
+        if (response.status !== 401) throw new Error();
+        error.textContent = "Incorrect passphrase. Try again.";
+        field.focus();
+        field.select();
+      } catch {
+        error.textContent = "Couldn’t sign in. Please try again.";
       }
-      window.location.reload();
+      button.disabled = false;
+      button.textContent = "Sign in";
     });`
   );
 }
@@ -1528,9 +1564,9 @@ function renderGalleryPage() {
   return shell(
     "Contact Sheet",
     `${HEADER}
-    <div class="layout">
+    <div class="layout" aria-busy="true">
       <aside class="rail" id="rail" aria-label="Filters">
-        <div class="rail-head"><span>Filters</span><button class="ctl" id="rail-close" type="button" aria-label="Close filters">Close \xD7</button></div>
+        <div class="rail-head"><span>Filters</span><button class="ctl" id="rail-close" type="button" aria-label="Close filters">${icon("close")}</button></div>
         <section class="rail-lib">
           <div class="rail-title"><h2>Library</h2></div>
           <div class="rail-list" id="library-list"></div>
@@ -1580,7 +1616,12 @@ function renderGalleryPage() {
           <div class="active-items" id="active-items" style="display:contents"></div>
           <button type="button" class="showing mini-link" id="showing"></button>
         </div>
-        <p class="status-line" id="status-line">Loading catalogue\u2026</p>
+        <p class="status-line" id="status-line" role="status"></p>
+        <div id="catalogue-loading">
+          <span class="sr-only" role="status">Loading images</span>
+          <div class="loading-grid" aria-hidden="true">${"<span></span>".repeat(12)}</div>
+        </div>
+        <button type="button" class="action" id="catalogue-retry" hidden>Try again</button>
         <div id="grid-wrap">
           <div class="grid" id="grid"></div>
           <div class="empty" id="empty" hidden>No images match these filters.</div>
@@ -1625,10 +1666,10 @@ function renderGalleryPage() {
     <div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-labelledby="lightbox-title" hidden>
       <div class="lb-stage">
         <span class="lb-count" id="lightbox-count"></span>
-        <button class="lb-btn lb-prev" id="lightbox-prev" type="button" aria-label="Previous">\u2190</button>
+        <button class="lb-btn lb-prev" id="lightbox-prev" type="button" aria-label="Previous">${icon("previous")}</button>
         <img id="lightbox-image" alt="">
         <p id="lightbox-no-preview" hidden>Preview unavailable</p>
-        <button class="lb-btn lb-next" id="lightbox-next" type="button" aria-label="Next">\u2192</button>
+        <button class="lb-btn lb-next" id="lightbox-next" type="button" aria-label="Next">${icon("next")}</button>
         <button class="lb-btn lb-close" id="lightbox-close" type="button" aria-label="Close">${icon("close")}</button>
       </div>
       <aside class="lb-drawer" aria-label="Image details">
@@ -1778,7 +1819,7 @@ var index_default = {
       if (pathname === "/api/catalogue" && request.method === "GET") {
         const auth = await requireGalleryAuth(request, env);
         if (auth instanceof Response) return auth;
-        return handleCatalogue(env);
+        return handleCatalogue(env, url);
       }
       if (pathname.startsWith("/api/visual/upload/")) {
         return handleVisualUpload(request, env);

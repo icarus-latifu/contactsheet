@@ -376,7 +376,7 @@ export const UI_JS = String.raw`
   function setStatus(text, isErr) {
     els.status.textContent = text || "";
     els.status.hidden = !text;
-    els.status.style.color = isErr ? "#b00020" : "";
+    els.status.style.color = isErr ? "var(--danger)" : "";
   }
   function ensurePicWorker() {
     if (PS.w) return PS.w;
@@ -386,17 +386,22 @@ export const UI_JS = String.raw`
       setStatus("Picture search could not start in this browser.", true);
       return null;
     }
-    setStatus("Loading picture search model (first time only)…");
+    setStatus("Loading picture search…");
     PS.w.onmessage = function (ev) {
       var m = ev.data;
+      if (m.type === "progress" && state.qMode !== "pics") return;
       if (m.type === "progress") {
         setStatus("Loading picture search… " + Math.round((m.done / m.total) * 100) + "%");
       } else if (m.type === "ready") {
         PS.ready = true;
-        if (!PS.pending) setStatus("Picture search ready. Describe a visual, colour, subject, or medium.");
+        if (!PS.pending && state.qMode === "pics") setStatus("");
       } else if (m.type === "result") {
         PS.busy = false;
         PS.ready = true;
+        if (state.qMode !== "pics" || !els.search.value.trim()) {
+          PS.pending = null;
+          return;
+        }
         if (PS.pending && PS.pending !== m.q) {
           var nextQ = PS.pending;
           PS.pending = null;
@@ -404,6 +409,7 @@ export const UI_JS = String.raw`
           return;
         }
         PS.pending = null;
+        if (els.search.value.trim() !== m.q) return;
         var scores = m.scores || [];
         var top = scores[0] || 0;
         var n = 0;
@@ -416,19 +422,19 @@ export const UI_JS = String.raw`
           rank: new Map(matchedIds.map(function (id, k) { return [id, k]; })),
           ms: m.ms
         };
-        setStatus(n + " visual matches · searched locally in " + m.ms + " ms");
+        setStatus(n ? "" : "No similar pictures found.");
         render();
       } else if (m.type === "error") {
         PS.busy = false;
         PS.pending = null;
-        setStatus("Picture search error: " + m.message, true);
+        if (state.qMode === "pics") setStatus("Couldn’t search pictures. Try again.", true);
         PS.w.terminate();
         PS.w = null;
       }
     };
     PS.w.onerror = function () {
       PS.busy = false;
-      setStatus("Picture search failed to load.", true);
+      if (state.qMode === "pics") setStatus("Picture search failed to load.", true);
       PS.w = null;
     };
     PS.w.postMessage({ type: "load" });
@@ -448,6 +454,14 @@ export const UI_JS = String.raw`
     w.postMessage({ type: "query", q: q, top: 300 });
   }
 
+  function searchHint() {
+    const narrow = els.search.clientWidth < 308;
+    els.search.placeholder = state.qMode === "pics"
+      ? (narrow ? "Describe a picture" : "Describe a picture, style or colour")
+      : (narrow ? "Search the library" : "Search images, prompts, SREF codes");
+  }
+  if ("ResizeObserver" in window) new ResizeObserver(searchHint).observe(els.search);
+
   function setQueryMode(mode) {
     if (state.qMode === mode) return;
     clearTimeout(searchTimer);
@@ -458,9 +472,7 @@ export const UI_JS = String.raw`
     state.q = "";
     state.picQuery = null;
     setStatus("");
-    els.search.placeholder = mode === "pics"
-      ? "Describe the picture: red poster, monochrome facade, ceramic…"
-      : "Search images, prompts, SREF codes";
+    searchHint();
     if (mode === "pics") ensurePicWorker();
     render();
     els.search.focus();
@@ -506,14 +518,23 @@ export const UI_JS = String.raw`
       LK.members.forEach(function (a) { a.sort(function (x, y) { return y[1] - x[1]; }); });
       LK.memberSet = LK.members.map(function (a) { return new Set(a.map(function (x) { return L.ids[x[0]]; })); });
     }
-    // Preload low-res sprite overview immediately
-    if (VI.sprite && VI.sprite.lo) {
+    // Reused sprite paths need a new browser cache key after each rebuild.
+    if (VI.sprite && VI.generated_at) {
+      const version = "?v=" + encodeURIComponent(VI.generated_at);
+      // Sprite filenames are reused by the index builder, even as slots move.
+      VI.sprite.sheets = VI.sprite.sheets.map(path => path + version);
+      if (VI.sprite.lo) VI.sprite.lo += version;
+    }
+    scheduleLayout();
+  }
+
+  function loadOverview() {
+    if (VI?.sprite?.lo && !SH.lo) {
       var lo = new Image();
       lo.onload = function () { if (isCanvasView()) drawCanvas(); };
       lo.src = VI.sprite.lo;
       SH.lo = lo;
     }
-    scheduleLayout();
   }
 
   function getSpriteSheet(si) {
@@ -1128,6 +1149,7 @@ export const UI_JS = String.raw`
   }
 
   function renderCanvasView() {
+    loadOverview();
     els.gridWrap.hidden = true;
     els.canvasWrap.hidden = false;
     els.mapOrderCtl.hidden = state.view !== "map";
@@ -1268,6 +1290,7 @@ export const UI_JS = String.raw`
   }
 
   function closeLightbox() {
+    if (cancelQuestion) cancelQuestion();
     els.lb.classList.remove("open");
     els.lb.hidden = true;
     state.lightboxIndex = -1;
@@ -1280,6 +1303,7 @@ export const UI_JS = String.raw`
   }
 
   function stepLightbox(delta) {
+    if (cancelQuestion) cancelQuestion();
     if (state.lightboxIndex < 0 || !state.images.length) return;
     var next = (state.lightboxIndex + delta + state.images.length) % state.images.length;
     openLightbox(next);
@@ -1385,6 +1409,11 @@ export const UI_JS = String.raw`
       return fallback;
     }
     var img = document.createElement("img");
+    const size = im.width && im.height ? [im.width, im.height] : VI?.dims?.[im.id];
+    if (size) {
+      img.width = size[0];
+      img.height = size[1];
+    }
     img.src = thumbUrl(im.id);
     img.alt = im.title || "";
     img.loading = index < 24 ? "eager" : "lazy";
@@ -1394,8 +1423,13 @@ export const UI_JS = String.raw`
   }
   function htmlToEl(html) { var t = document.createElement("template"); t.innerHTML = html.trim(); return t.content.firstElementChild; }
   function wireOpen(root, id) {
-    Array.from(root.querySelectorAll("[data-open]")).forEach(function (b) {
-      b.addEventListener("click", function () { openLightboxById(id); });
+    root.addEventListener("click", function (event) {
+      const target = event.target;
+      if (!target.closest("[data-open]")) {
+        if (target.closest("button, a, input, select, textarea, form, .tile-tools, .row-acts")) return;
+        if (window.getSelection()?.type === "Range") return;
+      }
+      openLightboxById(id);
     });
   }
 
@@ -1405,11 +1439,13 @@ export const UI_JS = String.raw`
     var title = escapeHtml(im.title || "Untitled");
     var author = escapeHtml(credit(im));
     var date = escapeHtml(im.post_date || im.reference?.category || "");
+    var byline = date ? author + " · " + date : author;
+    var summary = escapeHtml(im.reference?.notes || (kindOf(im) === "post" ? im.visual_description : im.reference?.prompt) || "");
     var el;
     if (lay === "list") {
       el = htmlToEl('<article class="lrow" data-id="' + id + '">' +
         '<button type="button" class="lrow-thumb" data-open aria-label="Open ' + title + '"></button>' +
-        '<div class="lrow-main"><button type="button" class="row-title" data-open>' + title + '</button><p class="row-desc">' + escapeHtml(im.visual_description || "") + "</p></div>" +
+        '<div class="lrow-main"><button type="button" class="row-title" data-open>' + title + '</button><p class="row-desc">' + summary + "</p></div>" +
         '<div class="row-tags">' + tagsHtml(im, true) + "</div>" +
         '<span class="row-author">' + author + "</span>" +
         '<span class="row-date">' + date + "</span>" +
@@ -1419,12 +1455,11 @@ export const UI_JS = String.raw`
       el = htmlToEl('<article class="card" data-id="' + id + '">' +
         '<button type="button" class="crow-thumb" data-open aria-label="Open ' + title + '"></button>' +
         '<div class="card-body"><button type="button" class="row-title card-title" data-open>' + title + "</button>" +
-        '<p class="card-desc">' + escapeHtml(im.visual_description || "") + "</p>" +
+        '<p class="card-desc">' + summary + "</p>" +
         '<div class="row-tags">' + tagsHtml(im, true) + "</div>" +
-        '<div class="card-foot"><span class="row-author">' + author + " · " + date + '</span><span class="row-acts">' + likeBtnHtml(im) + collBtnHtml(im) + "</span></div></div></article>");
+        '<div class="card-foot"><span class="row-author">' + byline + '</span><span class="row-acts">' + likeBtnHtml(im) + collBtnHtml(im) + "</span></div></div></article>");
       el.querySelector(".crow-thumb").appendChild(makeImg(im, index));
       if (im.reference?.prompt) {
-        el.querySelector(".card-desc").textContent = im.reference.notes || im.reference.prompt;
         el.querySelector(".card-body").insertAdjacentHTML("beforeend", '<div class="card-ref"><code>' +
           escapeHtml(im.reference.sref ? "--sref " + im.reference.sref : "Prompt reference") +
           '</code><button type="button" class="mini-link" data-copy-ref="' + id + '">Copy prompt</button></div>');
@@ -1434,7 +1469,7 @@ export const UI_JS = String.raw`
         '<button type="button" class="hrow-thumb" data-open aria-label="Open ' + title + '"></button>' +
         '<button type="button" class="row-title" data-open>' + title + "</button>" +
         '<div class="row-tags">' + tagsHtml(im, false) + "</div>" +
-        '<span class="row-meta">' + author + " · " + date + "</span>" +
+        '<span class="row-meta">' + byline + "</span>" +
         '<span class="row-acts">' + likeBtnHtml(im) + collBtnHtml(im) + "</span></article>");
       el.querySelector(".hrow-thumb").appendChild(makeImg(im, index));
     } else if (lay === "moodboard") {
@@ -1582,7 +1617,7 @@ export const UI_JS = String.raw`
         var cid = escapeHtml(c.id);
         var html = '<div class="coll-item' + (active ? " active" : "") + '" data-coll-item="' + cid + '"><div class="coll-line">' +
           '<button class="rail-row" type="button" data-coll="' + cid + '" aria-pressed="' + active + '">' + uiIcon("folder") + '<span class="t">' + escapeHtml(c.name) + '</span><span class="n">' + (c.image_count || 0) + "</span></button>" +
-          '<button class="coll-menu-btn" type="button" data-coll-menu="' + cid + '" aria-label="Collection options" aria-expanded="' + (edit ? "true" : "false") + '">⋯</button></div>';
+          '<button class="coll-menu-btn" type="button" data-coll-menu="' + cid + '" aria-label="Collection options" aria-expanded="' + (edit ? "true" : "false") + '">' + uiIcon("more") + '</button></div>';
         if (edit === "menu") {
           html += '<div class="coll-edit"><div class="acts"><button class="mini-link" type="button" data-coll-rename="' + cid + '">Rename</button><button class="mini-link danger" type="button" data-coll-del="' + cid + '">Delete</button><button class="mini-link muted" type="button" data-coll-cancel>Close</button></div></div>';
         } else if (edit === "rename") {
@@ -2317,27 +2352,65 @@ export const UI_JS = String.raw`
   wireCanvas();
 
   /* ---------- boot ---------- */
-  api("/api/catalogue").then(async function (cat) {
-    state.allImages = cat.images || [];
-    state.collections = cat.collections || [];
-    state.hasIndex = cat.visual;
-    if (location.hash === "#atlas" || (state.allImages.length && state.allImages.every(im => kindOf(im) === "atlas"))) {
-      state.scope = "atlas";
+  const layout = document.querySelector(".layout");
+  const loading = $("catalogue-loading");
+  const retry = $("catalogue-retry");
+  retry.addEventListener("click", loadLibrary);
+  async function readLibrary(retryOnChange = true) {
+    const index = await api("/api/catalogue?part=index");
+    // Older Workers return the whole catalogue even when given a query string.
+    const visual = index.visual ? api("/visual/index.json").catch(() => null) : null;
+    if (index.parts) {
+      let next = 0;
+      const results = [];
+      const readNext = async () => {
+        while (next < index.parts.length) {
+          const i = next++;
+          const {part} = index.parts[i];
+          results[i] = (await api("/api/catalogue?part=" + part)).images;
+        }
+      };
+      await Promise.all(Array.from({length: Math.min(5, index.parts.length)}, readNext));
+      if (index.parts.some(({size}, i) => size !== results[i].length)) {
+        if (retryOnChange) return readLibrary(false);
+        throw new Error("The library changed during loading");
+      }
+      index.images = results.flat();
     }
-    refreshArchive();
+    const data = await visual;
+    if (data) initVisualIndex(data);
+    else if (index.visual) notify("Visual index unavailable. Image browsing still works.");
+    return index;
+  }
+  function loadLibrary() {
+    retry.hidden = true;
+    loading.hidden = false;
+    layout.setAttribute("aria-busy", "true");
     setStatus("");
-    render();
-    openFromHash();
-    document.querySelector(".qmode").hidden = !cat.pictures;
-    if (cat.visual) {
-      try {
-        initVisualIndex(await api("/visual/index.json"));
-        els.views.hidden = !VI;
-        scheduleLayout();
-      } catch { notify("Visual index unavailable. Image browsing still works."); }
-    }
-  }).catch(function () {
-    setStatus("Could not load the catalogue. Refresh to try again.", true);
-  });
+    const controls = [els.search, $("upload-open"), $("prompt-open")];
+    controls.forEach(control => { control.disabled = true; });
+    readLibrary().then(function (cat) {
+      document.querySelector(".qmode").hidden = !cat.pictures;
+      els.views.hidden = !VI;
+      searchHint();
+      state.allImages = cat.images || [];
+      state.collections = cat.collections || [];
+      state.hasIndex = !!VI;
+      if (location.hash === "#atlas" || (state.allImages.length && state.allImages.every(im => kindOf(im) === "atlas"))) {
+        state.scope = "atlas";
+      }
+      refreshArchive();
+      render();
+      openFromHash();
+      controls.forEach(control => { control.disabled = false; });
+    }).catch(function () {
+      setStatus("Couldn’t load the library.", true);
+      retry.hidden = false;
+    }).finally(function () {
+      loading.hidden = true;
+      layout.removeAttribute("aria-busy");
+    });
+  }
+  loadLibrary();
 })();
 `;

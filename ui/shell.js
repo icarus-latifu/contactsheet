@@ -16,6 +16,9 @@ const glyphs = {
   copy: '<path d="M8 8h13v13H8zM4 16H2V2h14v2"/>',
   down: '<path d="m5 9 7 7 7-7"/>',
   check: '<path d="m3 12 6 6L21 6"/>',
+  previous: '<path d="M20 12H4m7-7-7 7 7 7"/>',
+  next: '<path d="M4 12h16m-7-7 7 7-7 7"/>',
+  more: '<g stroke="none" fill="currentColor"><circle cx="4" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="20" cy="12" r="1.8"/></g>',
   pictures: '<path d="M2 4h20v16H2zM2 17l6-6 4 4 4-4 6 6"/><circle cx="15" cy="8" r="1"/>'
 };
 const defs = Object.entries(glyphs).map(([name, shapes]) =>
@@ -25,18 +28,20 @@ export function icon(name) {
   return `<svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-${name}"></use></svg>`;
 }
 
+export const MARK = `<svg class="mark" viewBox="0 0 22 22" aria-hidden="true"><path fill="currentColor" d="M0 0h10v10H0zM12 0h10v10H12zM0 12h10v10H0zM12 12h10v10H12z"/></svg>`;
+
 export const HEADER = `
   <svg aria-hidden="true" width="0" height="0" style="position:absolute"><defs>${defs}</defs></svg>
   <header class="top">
     <div class="brand">
-      <svg class="mark" viewBox="0 0 22 22" aria-hidden="true"><path fill="currentColor" d="M0 0h10v10H0zM12 0h10v10H12zM0 12h10v10H0zM12 12h10v10H12z"/></svg>
+      ${MARK}
       <h1 class="wordmark">Contact Sheet</h1>
     </div>
     <div class="search">
       ${icon("search")}
       <div class="qmode" role="group" aria-label="Search mode" hidden>
-        <button type="button" id="qm-words" aria-pressed="true">Words</button>
-        <button type="button" id="qm-pics" aria-pressed="false">Pictures</button>
+        <button type="button" id="qm-words" aria-label="Search words" title="Search words" aria-pressed="true">${icon("search")}<span>Words</span></button>
+        <button type="button" id="qm-pics" aria-label="Search pictures" title="Search pictures" aria-pressed="false">${icon("pictures")}<span>Pictures</span></button>
       </div>
       <label class="sr-only" for="search">Search images, prompts, SREF codes</label>
       <input id="search" type="search" placeholder="Search images, prompts, SREF codes" autocomplete="off" spellcheck="false">
@@ -65,7 +70,7 @@ export const TOOLBAR = `<div class="gallery-bar">
     </div>
     <div class="gallery-actions">
       <button class="filters-btn" id="filters-btn" type="button" aria-controls="rail" aria-expanded="false">
-        ${icon("filters")}Filters<span class="badge" id="filters-badge" hidden>0</span>
+        ${icon("filters")}Filters<span class="badge" id="filters-badge" hidden></span>
       </button>
       <div class="sortwrap viewwrap">
         <button class="sortb" id="view-btn" type="button" aria-haspopup="menu" aria-expanded="false" aria-label="View layout">Grid</button>

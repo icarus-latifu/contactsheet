@@ -119,6 +119,9 @@ button:focus-visible, a:focus-visible { outline: 2px solid currentColor; outline
 .rail-lib .rail-row[aria-pressed=true] .n, .coll-item.active .rail-row .n, .coll-item.active .coll-menu-btn { color: inherit; }
 .rail-lib .rail-row[aria-pressed=true] .t, .coll-item.active .t { text-decoration: none; }
 .rail-colls .coll-line { align-items: center; gap: 0; }
+.rail-colls .rail-row { padding-right: 4px; gap: 9px; }
+.rail-colls .rail-row .t { white-space: normal; overflow-wrap: anywhere; text-align: left; }
+.rail-colls .rail-row .n { flex: none; }
 .rail-colls .coll-menu-btn { min-width: 28px; min-height: 36px; }
 .rail-colls .coll-item.active .rail-row { background: transparent; }
 .rail-colls .coll-edit { padding: 10px; }
@@ -129,6 +132,20 @@ button:focus-visible, a:focus-visible { outline: 2px solid currentColor; outline
 #tag-list .rail-row::before { content: ""; width: 12px; height: 12px; flex: none; border: 1px solid var(--ink); }
 #tag-list .rail-row[aria-pressed=true]::before { background: var(--ink); }
 .tile .cap { text-transform: none; font-size: 12px; }
+.status-line:empty { display: none; }
+#catalogue-loading { container-type: inline-size; max-height: calc(100dvh - var(--top) - var(--bar-height)); overflow: hidden; }
+.loading-grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; }
+.loading-grid span { aspect-ratio: 4/5; background: var(--chip); }
+@container (width < 1070px) { .loading-grid { grid-template-columns: repeat(4, 1fr); } }
+@container (width < 800px) { .loading-grid { grid-template-columns: repeat(3, 1fr); } }
+@container (width < 540px) { .loading-grid { grid-template-columns: repeat(2, 1fr); } }
+.layout[aria-busy=true] :is(.rail, .gallery-actions, .scope-title) { visibility: hidden; }
+:is(.lrow,.hrow,.card) { cursor: pointer; }
+:is(.lrow,.hrow):hover { background: var(--chip); }
+.coll-menu-btn .icon { width: 19px; }
+.card-desc:empty, .row-desc:empty { display: none; }
+:is(.row-date,.row-author,.row-meta) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
 /* A board already tells you these pictures belong to it. Show the folder on hover. */
 .in-collection :is(.tile,.mb-item):not(:hover):not(:focus-within):not(.is-liked) .tile-tools {
   opacity: 0; pointer-events: none;

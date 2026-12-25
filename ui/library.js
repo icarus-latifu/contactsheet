@@ -30,15 +30,55 @@ export const LIBRARY_JS = String.raw`
     if (!dialog.open) dialog.showModal();
     dialog.scrollTop = 0;
   }
-  function confirmAction(title, description, action) {
-    const dialog = $("confirm-dialog");
-    $("confirm-title").textContent = title;
-    $("confirm-text").textContent = description;
-    $("confirm-action").textContent = action;
-    dialog.returnValue = "";
+  // Confirm changes beside the action that requested them. The current
+  // dialog or viewer keeps its place, including unsaved fields and scroll.
+  let cancelQuestion = null;
+  function confirmAction(question, action) {
+    if (cancelQuestion) cancelQuestion();
+    const builder = $("prompt-dialog");
+    const inBuilder = builder.open;
+    const anchor = inBuilder ? builder.querySelector(".recipe-toolbar") : $("ref-use").parentElement;
+    const origin = document.activeElement;
+    const box = document.createElement("div");
+    box.className = "inline-question";
+    box.setAttribute("role", "group");
+    box.setAttribute("aria-labelledby", "question-text");
+    box.innerHTML = '<p id="question-text"></p><button type="button" class="action">Cancel</button>' +
+      '<button type="button" class="action primary"></button>';
+    box.firstElementChild.textContent = question;
+    const [cancel, proceed] = box.querySelectorAll("button");
+    proceed.textContent = action;
+    anchor.after(box);
     return new Promise(resolve => {
-      dialog.addEventListener("close", () => resolve(dialog.returnValue === "yes"), { once: true });
-      showDialog(dialog);
+      const finish = ok => {
+        document.removeEventListener("pointerdown", outside, true);
+        document.removeEventListener("focusin", outside, true);
+        document.removeEventListener("keydown", escape, true);
+        builder.removeEventListener("close", stop);
+        box.remove();
+        cancelQuestion = null;
+        if (origin?.isConnected && origin !== document.body && (inBuilder ? builder.open : !els.lb.hidden)) {
+          origin.focus({ preventScroll: true });
+        }
+        resolve(ok);
+      };
+      const stop = () => finish(false);
+      const outside = event => { if (!box.contains(event.target)) stop(); };
+      const escape = event => {
+        if (event.key !== "Escape") return;
+        event.preventDefault();
+        event.stopPropagation();
+        stop();
+      };
+      cancelQuestion = stop;
+      cancel.addEventListener("click", stop);
+      proceed.addEventListener("click", () => finish(true));
+      document.addEventListener("pointerdown", outside, true);
+      document.addEventListener("focusin", outside, true);
+      document.addEventListener("keydown", escape, true);
+      builder.addEventListener("close", stop);
+      cancel.focus({ preventScroll: true });
+      box.scrollIntoView({block:"nearest"});
     });
   }
   document.querySelectorAll("dialog").forEach(dialog => {

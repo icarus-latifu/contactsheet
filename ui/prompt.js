@@ -3,7 +3,7 @@ export const PROMPT_JS = String.raw`
   const promptForm = $("prompt-form");
   const promptDialog = $("prompt-dialog");
   const promptPicker = $("prompt-picker");
-  const saveForm = $("save-form");
+  const promptName = $("prompt-name");
   const draftFields = ["subject", "sref", "profile", "weight", "ratio", "extra"];
   let draft = blankPrompt();
   let activePrompt = "";
@@ -12,10 +12,10 @@ export const PROMPT_JS = String.raw`
   let promptRequest = 0;
 
   function promptChanged() {
-    return baseline !== JSON.stringify(draft);
+    return baseline !== JSON.stringify(draft) || promptName.value.trim() !== activeName;
   }
   async function mayReplace() {
-    return !promptChanged() || await confirmAction("Replace draft?", "Your unsaved changes will be lost.", "Replace");
+    return !promptChanged() || await confirmAction("Discard your unsaved changes?", "Discard changes");
   }
   function syncDraftCount() {
     $("prompt-count").textContent = draft.ids.length;
@@ -37,6 +37,11 @@ export const PROMPT_JS = String.raw`
       statusFor(promptForm, error.message, true);
     }
     formField(promptForm, "weight").disabled = !draft.sref.trim() && !/--sref\s/.test(draft.subject);
+    promptName.placeholder = draft.subject.trim().replace(/\s+/g, " ").slice(0,72) ||
+      state.byId.get(draft.ids[0])?.title.slice(0,72) || "Untitled prompt";
+    $("prompt-save").textContent = activePrompt ? "Update prompt" : "Save prompt";
+    $("save-copy").hidden = !activePrompt;
+    $("save-copy").disabled = $("prompt-save").disabled;
     $("prompt-delete").hidden = !activePrompt;
   }
   function drawReferences() {
@@ -53,9 +58,8 @@ export const PROMPT_JS = String.raw`
         escapeHtml(id) + '" aria-label="Remove ' + title + '">' + uiIcon("close") + '</button></div>';
     }).join("") + '<button type="button" class="add-swatch" id="browse-refs">' + uiIcon("plus") + 'Browse</button>';
     const hints = [];
-    if (visual) hints.push("Images without codes stay here as visual references. Private links are never added to the prompt.");
+    if (visual) hints.push("Images without codes stay in the draft. Their private links won’t be copied.");
     if (absent) hints.push("A saved image is unavailable. Its saved text is still editable.");
-    if (!draft.ids.length) hints.push("Browse the library to add images and styles.");
     $("prompt-hint").textContent = hints.join(" ");
     syncDraftCount();
   }
@@ -141,7 +145,7 @@ export const PROMPT_JS = String.raw`
   }
   function resetPrompt() {
     draft = blankPrompt();
-    activePrompt = activeName = "";
+    activePrompt = activeName = promptName.value = "";
     baseline = JSON.stringify(draft);
     populateForm();
   }
@@ -215,7 +219,7 @@ export const PROMPT_JS = String.raw`
     try {
       const {prompt} = await api("/api/prompts/" + encodeURIComponent(id));
       activePrompt = prompt.id;
-      activeName = prompt.name;
+      activeName = promptName.value = prompt.name;
       draft = prompt.draft;
       baseline = JSON.stringify(draft);
       populateForm();
@@ -223,7 +227,7 @@ export const PROMPT_JS = String.raw`
     finally { promptPicker.disabled = false; }
   });
   $("prompt-delete").addEventListener("click", async () => {
-    if (!activePrompt || !await confirmAction("Delete prompt?", "Remove “" + activeName + "” from saved prompts? The images will stay in your library.", "Delete")) return;
+    if (!activePrompt || !await confirmAction("Delete “" + activeName + "”? Your images will stay in the library.", "Delete prompt")) return;
     try {
       await apiSend("/api/prompts/" + encodeURIComponent(activePrompt), "DELETE");
       resetPrompt();
@@ -231,35 +235,30 @@ export const PROMPT_JS = String.raw`
       statusFor(promptForm, "Prompt deleted.");
     } catch (err) { statusFor(promptForm, err.message, true); }
   });
-  promptForm.addEventListener("submit", event => {
+  promptForm.addEventListener("submit", async event => {
     event.preventDefault();
-    if ($("prompt-save").disabled) return;
-    statusFor(saveForm);
-    $("save-copy").hidden = !activePrompt;
-    $("save-confirm").textContent = activePrompt ? "Update" : "Save";
-    const name = formField(saveForm, "name");
-    name.value = activeName || draft.subject.trim().slice(0,72) || state.byId.get(draft.ids[0])?.title.slice(0,72) || "";
-    showDialog($("save-dialog"));
-    name.focus(); name.select();
-  });
-  $("save-copy").addEventListener("click", () => savePrompt(true));
-  saveForm.addEventListener("submit", event => { event.preventDefault(); savePrompt(false); });
-  async function savePrompt(asCopy) {
-    if (!saveForm.reportValidity() || $("save-confirm").disabled) return;
-    $("save-confirm").disabled = $("save-copy").disabled = true;
-    const updating = activePrompt && !asCopy;
-    const name = formField(saveForm, "name").value.trim();
+    if ($("prompt-save").disabled || promptDialog.hasAttribute("aria-busy")) return;
+    const updating = activePrompt && event.submitter !== $("save-copy");
+    let name = promptName.value.trim() || promptName.placeholder;
+    if (event.submitter === $("save-copy") && name === activeName) name = name.slice(0, 93) + " (copy)";
     const path = "/api/prompts" + (updating ? "/" + encodeURIComponent(activePrompt) : "");
+    const controls = Array.from(promptForm.querySelectorAll("button,input,select,textarea")).filter(el => !el.disabled);
+    controls.forEach(el => { el.disabled = true; });
+    promptDialog.setAttribute("aria-busy", "true");
     try {
       const {prompt} = await apiSend(path, updating ? "PUT" : "POST", { name, draft });
       activePrompt = prompt.id;
-      activeName = prompt.name;
+      activeName = promptName.value = prompt.name;
       baseline = JSON.stringify(draft);
-      $("save-dialog").close();
       $("prompt-delete").hidden = false;
-      statusFor(promptForm, "Saved “" + name + "”.");
+      $("save-copy").hidden = false;
+      $("prompt-save").textContent = "Update prompt";
+      statusFor(promptForm, "Saved “" + prompt.name + "”.");
       await listPrompts();
-    } catch (err) { statusFor(saveForm, err.message, true); }
-    finally { $("save-confirm").disabled = $("save-copy").disabled = false; }
-  }
+    } catch (err) { statusFor(promptForm, err.message, true); }
+    finally {
+      promptDialog.removeAttribute("aria-busy");
+      controls.forEach(el => { el.disabled = false; });
+    }
+  });
 `;

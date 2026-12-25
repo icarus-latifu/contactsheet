@@ -82,23 +82,13 @@ export const DIALOGS = `
           </label>
         </details>
         <label class="field">Prompt<output id="prompt-output" class="code-box"></output></label>
+        <label class="field">Prompt name<input id="prompt-name" type="text" maxlength="100" autocomplete="off" placeholder="Untitled prompt"></label>
       </div>
       ${feedback}
       <div class="dialog-actions">
-        <button type="submit" class="action" id="prompt-save">Save</button>
+        <button type="submit" class="action" id="prompt-save">Save prompt</button>
+        <button type="submit" class="action" id="save-copy" hidden>Save a copy</button>
         <button type="button" class="action primary" id="prompt-copy">${icon("copy")}Copy prompt</button>
-      </div>
-    </form>
-  </dialog>
-
-  <dialog id="save-dialog" class="studio compact" aria-labelledby="save-title">
-    <form id="save-form">
-      <div class="dialog-heading"><h2 id="save-title">Save prompt</h2>${close}</div>
-      <label class="field">Name<input name="name" required maxlength="100" autocomplete="off"></label>
-      ${feedback}
-      <div class="dialog-actions">
-        <button type="button" id="save-copy" class="action">Save as new</button>
-        <button type="submit" class="action primary" id="save-confirm">Save</button>
       </div>
     </form>
   </dialog>
@@ -115,11 +105,4 @@ export const DIALOGS = `
     </form>
   </dialog>
 
-  <dialog id="confirm-dialog" class="studio compact" aria-labelledby="confirm-title">
-    <form method="dialog">
-      <div class="dialog-heading"><h2 id="confirm-title"></h2>${close}</div>
-      <p id="confirm-text"></p>
-      <div class="dialog-actions">${cancel}<button type="submit" class="action primary" id="confirm-action" value="yes">Continue</button></div>
-    </form>
-  </dialog>
   <div id="notice" role="status" hidden></div>`;

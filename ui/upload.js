@@ -67,6 +67,7 @@ export const UPLOAD_JS = String.raw`
       for (const name of ["notes", "source", "category", "prompt", "sref", "profile"]) field(name).value = ref[name] || "";
       uploadButton.textContent = "Save changes";
     } else setFiles(incoming);
+    if (image) els.lb.hidden = true;
     showDialog(uploadDialog);
     if (atlas) field("notes").focus();
   }
@@ -75,11 +76,18 @@ export const UPLOAD_JS = String.raw`
   uploadDialog.addEventListener("close", () => {
     clearSamples();
     files = [];
+    if (editing && state.lightboxIndex >= 0) {
+      const scroll = $("lb-drawer-body").scrollTop;
+      els.lb.hidden = false;
+      openLightbox(state.lightboxIndex);
+      $("lb-drawer-body").scrollTop = scroll;
+      $("ref-edit").focus({preventScroll:true});
+    }
     editing = null;
   });
   fileInput.addEventListener("change", () => { if (fileInput.files.length) setFiles(Array.from(fileInput.files)); });
   function receiveFiles(list) {
-    if (!list.length || uploadButton.disabled || editing) return;
+    if (!list.length || $("upload-open").disabled || uploadButton.disabled || editing) return;
     if (uploadDialog.open) setFiles(list);
     else if (!document.querySelector("dialog[open]") && els.lb.hidden) openUpload(list);
   }
@@ -140,7 +148,6 @@ export const UPLOAD_JS = String.raw`
         Object.assign(editing, result.image);
         searchCache.delete(editing);
         refreshArchive();
-        openLightbox(state.lightboxIndex);
         needsRefresh = true;
         uploadDialog.close();
         notify("Changes saved");

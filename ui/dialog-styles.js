@@ -126,7 +126,16 @@ body:has(dialog[open]), body.filter-open { overflow: hidden; }
 #prompt-dialog .form-status:not(:empty) { background: var(--bg); }
 #upload-dialog textarea { scroll-margin-bottom: 100px; }
 .action:focus-visible { outline-color: var(--ink); }
-#save-confirm:only-child, #save-copy[hidden] + #save-confirm { flex: 1; }
+.inline-question { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 0 0 16px; padding: 12px 0; border-bottom: 1px solid var(--line); }
+.inline-question p { width: 100%; margin: 0 0 4px; font: 400 14px/1.45 var(--mono); overflow-wrap: anywhere; }
+.inline-question .action { padding: 8px 10px; font-size: 13px; }
+#prompt-name::placeholder { text-overflow: ellipsis; }
+#prompt-form .dialog-actions { gap: 8px; }
+#prompt-form .action { letter-spacing: .02em; }
+@media (max-width: 520px) {
+  #prompt-form .dialog-actions:has(#save-copy:not([hidden])) { display: grid; grid-template-columns: 1fr 1fr; }
+  #prompt-form .dialog-actions:has(#save-copy:not([hidden])) #prompt-copy { grid-column: 1/-1; }
+}
 @media (max-width: 1290px) {
   .top { gap: 12px; }
   .top-actions { gap: 8px; }
