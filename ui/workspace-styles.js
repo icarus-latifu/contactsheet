@@ -191,8 +191,10 @@ button:focus-visible, a:focus-visible { outline: 2px solid currentColor; outline
   .print-pages { display: block; page: contact-sheet; font: 400 9pt var(--mono); }
   .print-pages section { height: 265mm; break-inside: avoid; display: grid; grid-template-rows: 11mm 1fr; gap: 5mm; }
   .print-pages section + section { break-before: page; }
-  .print-pages header { display: flex; align-items: baseline; justify-content: space-between; border-bottom: 1pt solid; }
-  .print-pages strong { font: 900 15pt var(--display); letter-spacing: -.05em; text-transform: uppercase; }
+  .print-pages header { display: flex; gap: 5mm; align-items: baseline; border-bottom: 1pt solid; white-space: nowrap; }
+  .print-pages header > :last-child { margin-left: auto; }
+  .print-pages .print-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 11pt; }
+  .print-pages strong { font: 900 15pt var(--display); letter-spacing: -.03em; word-spacing: .12em; text-transform: uppercase; }
   .print-pages section > div {
     display: grid; gap: 4mm; grid-template-columns: repeat(var(--columns), minmax(0,1fr));
     grid-template-rows: repeat(var(--rows), minmax(0,1fr)); min-height: 0;

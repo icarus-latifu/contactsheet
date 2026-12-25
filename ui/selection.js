@@ -58,7 +58,7 @@ export const SELECTION_JS = String.raw`
     }
     syncSelection();
   });
-  // Build a temporary print tree containing only selected images and titles.
+  // Build a temporary print tree containing only the selection and its labels.
   // The browser handles PDF output. Nothing is uploaded to a printing service.
   printButton.addEventListener("click", async () => {
     const images = Array.from(selected, id => state.byId.get(id)).filter(Boolean);
@@ -68,6 +68,8 @@ export const SELECTION_JS = String.raw`
     printButton.textContent = "Loading…";
     const pages = document.createElement("div");
     pages.className = "print-pages";
+    const board = collById(state.collection);
+    const title = board && images.every(im => collsOf(im).includes(board.id)) ? board.name : "";
     const perPage = 9;
     const columns = images.length === 1 ? 1 : images.length <= 4 ? 2 : 3;
     const rows = Math.ceil(Math.min(perPage, images.length) / columns);
@@ -77,13 +79,22 @@ export const SELECTION_JS = String.raw`
       const page = document.createElement("section");
       page.innerHTML = '<header><strong>Contact Sheet</strong><span>' +
         (offset / perPage + 1) + ' / ' + Math.ceil(images.length / perPage) + '</span></header><div></div>';
+      if (title) {
+        const name = document.createElement("span");
+        name.className = "print-title";
+        name.textContent = title;
+        page.firstElementChild.lastElementChild.before(name);
+      }
       const grid = page.lastElementChild;
       grid.style.setProperty("--columns", columns);
       grid.style.setProperty("--rows", rows);
       batch.forEach((im, i) => {
         const fig = document.createElement("figure");
         const caption = document.createElement("figcaption");
-        caption.textContent = String(offset + i + 1).padStart(2, "0") + "  " + im.title;
+        // Atlas titles can be truncated prompt snippets repeated across styles.
+        // A printed Atlas ID takes the owner back to the exact search result.
+        const label = im.reference?.atlasId || im.title;
+        caption.textContent = String(offset + i + 1).padStart(2, "0") + "  " + label;
         if (im.media_url) {
           const img = new Image();
           img.alt = im.title;
