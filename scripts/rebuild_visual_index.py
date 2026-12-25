@@ -105,7 +105,8 @@ def fetch_catalogue(headers):
         with urllib.request.urlopen(req, timeout=30) as r:
             data = json.loads(r.read().decode("utf-8"))
         batch = data.get("images", [])
-        images.extend(batch)
+        # A reference with a missing preview keeps its prompt but has no visual embedding.
+        images.extend(im for im in batch if im.get("media_url"))
         if not data.get("has_more") or not batch:
             break
         page += 1

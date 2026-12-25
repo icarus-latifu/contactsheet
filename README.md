@@ -1,30 +1,37 @@
 # Contact Sheet
 
-Contact Sheet is a private, single-owner visual reference gallery that runs as a single Cloudflare Worker backed by D1 (SQLite metadata and full-text search) and R2 (image originals, thumbnails and search artefacts). It is designed for one person curating a personal archive of still images saved from social posts: there is one passphrase, one session cookie, and one ingest token for automation.
+Contact Sheet is a private, single-owner inspiration library. Keep uploads, images from social posts and SREF Atlas references together. Select images to make a collection, print a contact sheet or compose a Midjourney prompt.
 
-The whole application — API, HTML, CSS and browser JavaScript — is served from `worker.js`. There is no build step.
+A Cloudflare Worker serves the gallery, API and private media. D1 stores metadata, collections and saved prompts. R2 stores images and any optional search assets. Wrangler bundles the modules with no separate frontend build.
 
-## Features
+## Using the library
 
-All of the following are implemented in `worker.js`:
+1. **Collect images.** Choose **Add image**, drop files on the gallery or paste an image. JPEG, PNG, GIF and WebP are supported up to 20 MiB each. Choose up to 50 at a time. Add tags, a source link, a note and an optional collection. Under **Midjourney details**, add the original prompt, codes and category. Repeated uploads of the same bytes reuse the saved upload and keep your edits.
+2. **Find a reference.** Press ⌘ K, Ctrl K or `/` and search by text, notes, tags, source, style code or profile. Narrow the results by source, category or tag. Open any image for details. The arrow keys step through results, `L` toggles a like and Escape closes the viewer.
+3. **Make a board.** Choose **Select** and pick images across filters or layouts. **Select shown** adds the currently loaded results. **Add to collection** creates or updates a collection. **Print** opens the browser print dialog, where you can save a PDF. The sheet uses the selection order and up to nine uncropped images with titles per A4 page. Notes, codes and source links are excluded from the sheet unless they are part of a title.
+4. **Make a prompt.** **Copy prompt** on a reference copies the original snippet. **Use prompt** opens an editable copy. **Add to builder** adds a reference to your draft. For a mix, select up to 24 images and choose **Build prompt**. You can also start from **Prompt** in the header and paste an existing prompt into Subject.
+5. **Refine and save.** Remove individual codes, edit the full list or adjust weight, aspect ratio and other parameters. A reference without codes stays visible in the draft. Contact Sheet never appends your private media links to the prompt. **Save** stores the named draft with its references. Reopen it from **Saved prompts** to update it or save a new copy. **Copy prompt** puts the text on your clipboard. Nothing is submitted to Midjourney.
 
-- **Passphrase sign-in** with a PBKDF2-SHA256 hash, HMAC-signed `cs_session` cookie (HttpOnly, Secure, SameSite=Lax, 30 days).
-- **Bearer-token ingest API** for automation: batch upsert of up to 50 items per call, image download (or inline base64), type sniffing, size cap of 20 MiB, duplicate detection on `(post_url, image_url)`.
-- **Catalogue browsing**: five layouts (Grid with justified rows, List, Cards, Headlines, Moodboard), sort by newest / oldest / author / shuffle, filters by tag (And/Or), year, author, liked, and collection.
-- **Words search** through SQLite FTS5 (title, description, tags, author, post text) with a client-side fallback.
-- **Pictures search**: natural-language image search that runs a CLIP text encoder locally in a Web Worker against int8 image embeddings served from R2 — no third-party API calls.
-- **Visual canvases**: Map (clustered by tag), Look (colour and tone field), Content (semantic field) and Links (visual-trait ring with nearest neighbours), all rendered on a pannable, zoomable `<canvas>` from sprite sheets.
-- **Curation**: likes, named collections, and per-image tag editing with suggestions, available from the grid, the lightbox and the rail.
-- **Lightbox** with keyboard navigation (←/→, Esc, `L` to like), similar images, visual traits, full post text and a link back to the source post.
-- **Light mode by default with a dark toggle**, persisted in `localStorage`.
-- **Strict security headers** on every HTML response, including a Content Security Policy that allows only same-origin scripts, workers and connections (plus Google Fonts for styles and fonts).
+The builder supports weighted style codes, profiles, public image URLs you enter yourself, and extra parameters such as model versions. Model compatibility varies. See Midjourney’s [style reference](https://docs.midjourney.com/hc/en-us/articles/32180011136653-Style-Reference) and [personalisation](https://docs.midjourney.com/hc/en-us/articles/32433330574221-Personalization) guides.
+
+## Gallery features
+
+- Browse Grid, List, Cards, Headlines or Moodboard in light or dark mode. Grid and Moodboard keep natural aspect ratios.
+- Search the entire loaded catalogue in the browser. The paginated API supports SQLite FTS5 plus reference metadata search.
+- With the optional index installed, Map, Look, Content and Links show visual relationships. Pictures search uses a local CLIP text encoder and embeddings served from R2.
+- A passphrase with a PBKDF2-SHA256 hash protects the gallery. A signed session cookie grants access to curation tools. A separate bearer token authorises automated imports.
+- Content Security Policy restricts images, scripts and connections to the app, with Google Fonts for typography. Keep source archives, configuration and secrets out of Git.
 
 ## Repository layout
 
 | Path | Purpose |
 | --- | --- |
-| `worker.js` | The complete Cloudflare Worker (ES module, `export default { fetch }`). |
-| `schema.sql` | D1 schema: `images`, `images_fts` (FTS5 external-content table with triggers), `collections`, `collection_items`, indexes. |
+| `worker.js` | Worker entry point, authentication, API, private media and page assembly. |
+| `lib/` | Reference metadata, validation, D1 writes and R2 staging. |
+| `ui/` | Gallery shell, styles, lightbox, selection, uploads, prompt editor and browser code. |
+| `schema.sql` | Images and search triggers, collections, reference metadata, saved prompts and indexes. |
+| `scripts/import-atlas.mjs` | Private Atlas directory validator and resumable importer. |
+| `tests/` | Node tests with an in-memory SQLite database, an R2 adapter and synthetic data. |
 | `wrangler.toml.example` | Template configuration. Copy to `wrangler.toml` and fill in your own bindings. |
 | `scripts/rebuild_visual_index.py` | Builds thumbnails, sprite sheets, the visual index and CLIP search artefacts, then uploads them to the Worker. |
 | `scripts/requirements.txt` | Python dependencies for the script. |
@@ -32,8 +39,8 @@ All of the following are implemented in `worker.js`:
 
 ## Requirements
 
-- A Cloudflare account with Workers, D1 and R2 enabled.
-- Node.js 18+ and `wrangler` (`npm i -g wrangler` or `npx wrangler`).
+- A Cloudflare account with Workers, D1 and R2 enabled for deployment. Tests run locally without a Cloudflare account.
+- Node.js 22.13+ and `wrangler` (`npm i -g wrangler` or `npx wrangler`).
 - Python 3.9+ for the optional visual-index script.
 
 ## Setup
@@ -83,7 +90,7 @@ All of the following are implemented in `worker.js`:
    wrangler deploy
    ```
 
-   Open the Worker URL, enter the passphrase, and you will see an empty gallery until something is ingested.
+   Open the Worker URL and enter the passphrase. A fresh library starts empty. You can add images from the gallery or import a private archive.
 
 ### Local development
 
@@ -94,7 +101,30 @@ wrangler dev
 
 `wrangler dev` reads secrets from a git-ignored `.dev.vars` file (`KEY=value` per line). Browsers treat `localhost` as a secure context, so the `Secure` cookie flag works locally.
 
-## Ingesting images
+## Importing an SREF Atlas
+
+Keep the Atlas export outside this repository. Point the importer at its `public` directory, containing `data/references.json` and `previews/<source>/<id>.webp`. Each item in `references` supplies an ID, title, source, category, tags, image count and preview path. The importer also preserves the source collection, link, SREF, profile and original prompt when present. One entry can represent several source images in a single preview.
+
+First run a local check. The validator checks the complete index and the expected lossy WebP headers and sizes before sending any records.
+
+```bash
+node scripts/import-atlas.mjs /path/to/atlas/public --dry-run
+```
+
+The default is to stop on missing or zero-byte previews. Add `--allow-missing` if you want to keep those records as searchable, prompt-only entries. This flag still rejects malformed non-empty files. Each preview must fit within 256 KiB.
+
+For a local import, apply the schema, run `wrangler dev` and supply `CONTACT_SHEET_INGEST_TOKEN` through your local environment. Set `CONTACT_SHEET_URL` to the exact origin printed by Wrangler. A dry run needs neither variable.
+
+```bash
+export CONTACT_SHEET_URL="http://127.0.0.1:8787"
+node scripts/import-atlas.mjs /path/to/atlas/public --allow-missing
+```
+
+Remote imports require an HTTPS origin and an explicit `--remote` flag. Verify the target before using it. Only a local loopback origin is accepted without the flag. Redirects are refused. URLs in the archive are attribution only.
+
+The importer sends batches of 20 to `POST /api/atlas/import`. Re-run after a failure to resume. Matching IDs are skipped, preserving existing metadata, likes, notes, tags and collections. Restoring an absent preview and re-running fills its empty media slot. Open `/#atlas` to browse the results or `/#ref=<atlas-id>` to go directly to an entry.
+
+## Ingesting social posts
 
 Ingestion is done with the bearer token. Each item needs `title`, `visual_description`, `topic_tags` (array), `author_handle`, `post_text`, `post_url`, `image_url` and `post_date` (`YYYY-MM-DD`); `width`, `height`, `content_type` and `image_base64` are optional.
 
@@ -109,7 +139,7 @@ Re-sending an existing `(post_url, image_url)` pair is skipped unless `"upsert":
 
 ## Rebuilding the visual index
 
-The canvases (Map / Look / Content / Links), the lightbox's "Similar" and "Visual traits" blocks, and Pictures search all depend on artefacts produced by `scripts/rebuild_visual_index.py`. The script downloads every original through the Worker, builds 420 px thumbnails and 16×16 sprite sheets, computes CLIP image embeddings with ONNX Runtime, lays out the 2-D fields with PCA/t-SNE, and uploads everything to R2 via `PUT /api/visual/upload/<key>`.
+The canvases (Map / Look / Content / Links), the lightbox's "Similar" and "Visual traits" blocks, and Pictures search all depend on artefacts produced by `scripts/rebuild_visual_index.py`. The script skips records without media, downloads each available image through the Worker, builds 420 px thumbnails and 16×16 sprite sheets, computes CLIP image embeddings with ONNX Runtime, lays out the 2-D fields with PCA/t-SNE, and uploads everything to R2 via `PUT /api/visual/upload/<key>`.
 
 ```bash
 python3 -m pip install -r scripts/requirements.txt
@@ -139,25 +169,20 @@ Runs are incremental: originals, thumbnails and embeddings are cached under the 
 ## Verification
 
 ```bash
-node --check worker.js
+npm run check
 python3 -m py_compile scripts/rebuild_visual_index.py
+npx wrangler deploy --dry-run
 ```
+
+The Node tests use built-in modules and need no installation or credentials. They exercise authentication boundaries, migration of existing galleries, imports, retry safety, uploads, drafts, prompt composition and catalogue pagination. Bundle verification requires a local `wrangler.toml`.
 
 ## Roadmap
 
-Logical next pull requests, roughly in order:
-
-1. Split `worker.js` into ES modules (`crypto`, `http`, `auth`, `gallery`, `curation`, `ingest`, `media`, `ui-css`, `ui-js`, `pages`, `index`) with a bundling step, keeping the deployed behaviour identical.
-2. Add an X / Instagram source filter and update the sign-in copy accordingly.
-3. Multi-select with bulk actions (like, tag, add to collection, delete).
-4. Carousel grouping so multi-image posts read as one item.
-5. Searchable per-image notes.
-6. Dominant hex colour swatches per image, with a colour filter.
-7. Perceptual-hash duplicate detection at ingest time.
-8. Shareable read-only collection links.
-9. Masonry packing for the Cards layout.
-10. Mobile lightbox polish.
-11. Retire the legacy `GALLERY_PASSPHRASE` binding.
+- Group images from one post into a carousel.
+- Add dominant colour swatches and colour filtering.
+- Detect visually similar uploads beyond exact byte matches.
+- Support additional bulk curation actions.
+- Retire the legacy plaintext passphrase binding.
 
 ## Licence
 

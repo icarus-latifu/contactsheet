@@ -34,3 +34,13 @@ venv/
 .venv/
 __pycache__/
 *.pyc
+
+# Private reference exports and source previews
+references.json
+previews/
+*.gif
+*.avif
+*.heic
+*.zip
+*.sqlite*
+.dev.vars.*

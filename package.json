@@ -1,0 +1,11 @@
+{
+  "name": "contact-sheet",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "check": "node --check worker.js && npm test",
+    "import:atlas": "node scripts/import-atlas.mjs"
+  },
+  "engines": { "node": ">=22.13" }
+}

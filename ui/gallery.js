@@ -1,6 +1,13 @@
+import { COMPOSER_JS } from "./composer.js";
+import { LIBRARY_JS } from "./library.js";
+import { SELECTION_JS } from "./selection.js";
+import { UPLOAD_JS } from "./upload.js";
+import { PROMPT_JS } from "./prompt.js";
+
 export const UI_JS = String.raw`
 (function () {
   var state = {
+    scope: "all", source: "", category: "",
     view: "grid", // grid | map | look | content | links
     qMode: "words", // words | pics
     q: "",
@@ -18,7 +25,6 @@ export const UI_JS = String.raw`
     catalogueTotal: 0,
     allImages: [],
     byId: new Map(),
-    ftsIds: null, // Set of matching IDs when Words search is active
     images: [], // currently displayed ordered list in Grid (and lightbox sequence)
     shown: 0,
     pageSize: 72,
@@ -33,7 +39,8 @@ export const UI_JS = String.raw`
 
   var VI = null; // /visual/index.json payload
   var aspects = {};
-  var requestSeq = 0;
+  var lightboxOrigin = null;
+  var needsRefresh = false;
 
   function $(id) { return document.getElementById(id); }
   var els = {
@@ -115,6 +122,9 @@ export const UI_JS = String.raw`
   }
 
   function thumbUrl(id) {
+    var im = state.byId.get(id);
+    if (im && !im.media_url) return "";
+    if (im && (kindOf(im) === "atlas" || (!VI?.slot && !state.hasIndex) || (VI?.slot && VI.slot[id] === undefined))) return im.media_url;
     return "/thumb/" + encodeURIComponent(id) + ".jpg";
   }
 
@@ -128,7 +138,8 @@ export const UI_JS = String.raw`
   }
   function setTheme(theme) {
     document.documentElement.setAttribute("data-theme", theme);
-    els.theme.textContent = theme === "dark" ? "Light" : "Dark";
+    els.theme.title = theme === "dark" ? "Light mode" : "Dark mode";
+    els.theme.setAttribute("aria-label", els.theme.title);
     try { localStorage.setItem("cs-theme", theme); } catch (e) {}
     if (isCanvasView()) drawCanvas();
   }
@@ -146,17 +157,21 @@ export const UI_JS = String.raw`
 
   /* ---------- rail ---------- */
   function renderTags() {
-    var tags = state.allTags;
+    const find = $("tag-find").value.toLowerCase().trim();
+    const available = state.facetTags || state.allTags;
+    const tags = find ? available.filter(row => row.tag.includes(find)) : available;
     if (!tags.length) {
-      els.tagList.innerHTML = '<p class="rail-empty">No tags yet.</p>';
+      els.tagList.innerHTML = '<p class="rail-empty">' + (find ? 'No tags match.' : 'No tags yet.') + '</p>';
       els.tagMore.hidden = true;
       return;
     }
     var visible = tags;
     if (!state.showAllTags) {
-      var frequent = tags.filter(function (row) { return row.count >= 2; });
-      visible = frequent.length >= 1 ? frequent.slice(0, 20) : tags.slice(0, 20);
-      if (visible.length < Math.min(20, tags.length) && frequent.length < 20) visible = tags.slice(0, 20);
+      // Prioritise creative terms over file format and version labels.
+      // Find and Show all still expose every original tag.
+      const creative = find ? tags : tags.filter(row => !state.sourceTags?.has(row.tag) &&
+        !/^(pdf|website|the|here|and|midjourney .+|v\d.*)$/i.test(row.tag));
+      visible = (creative.length ? creative : tags).slice(0, 20);
       state.tags.forEach(function (t) {
         if (!visible.some(function (row) { return row.tag === t; })) {
           var found = tags.filter(function (row) { return row.tag === t; })[0];
@@ -169,8 +184,7 @@ export const UI_JS = String.raw`
       return '<button class="rail-row" type="button" data-tag="' + escapeHtml(row.tag) + '" aria-pressed="' + pressed + '">' +
         '<span class="t">' + escapeHtml(row.tag) + '</span><span class="n">' + row.count + "</span></button>";
     }).join("");
-    var dl = $("tag-options");
-    if (dl) dl.innerHTML = tags.map(function (row) { return '<option value="' + escapeHtml(row.tag) + '"></option>'; }).join("");
+
     els.tagMore.hidden = visible.length >= tags.length && !state.showAllTags;
     els.tagMore.textContent = state.showAllTags ? "Show fewer" : "Show all (" + tags.length + ")";
   }
@@ -202,12 +216,15 @@ export const UI_JS = String.raw`
   }
 
   function updateFilterChrome() {
-    var count = state.tags.length + (state.author ? 1 : 0) + (state.year ? 1 : 0) + (state.q ? 1 : 0) + (state.picQuery ? 1 : 0) + (state.trait !== null ? 1 : 0);
+    var count = Number(!!state.source) + Number(!!state.category) + state.tags.length + (state.author ? 1 : 0) + (state.year ? 1 : 0) + (state.q ? 1 : 0) + (state.picQuery ? 1 : 0) + (state.trait !== null ? 1 : 0);
     els.clear.hidden = count === 0;
     els.filtersBadge.hidden = count === 0;
     els.filtersBadge.textContent = String(count);
 
     var chips = [];
+    for (const field of ["source", "category"]) {
+      if (state[field]) chips.push('<button class="active-chip" type="button" data-clear="' + field + '">' + escapeHtml(state[field]) + " ×</button>");
+    }
     if (state.q) {
       chips.push('<button class="active-chip" type="button" data-clear="q">“' + escapeHtml(state.q) + '” ×</button>');
     }
@@ -229,14 +246,17 @@ export const UI_JS = String.raw`
     });
     els.activeItems.innerHTML = chips.join("");
     els.activeBar.hidden = chips.length === 0;
-    els.showing.textContent = state.total + " of " + state.catalogueTotal;
-    els.count.textContent = String(state.catalogueTotal || state.total || "");
+    els.showing.textContent = count ? "Clear filters" : "";
+    renderLibrary();
   }
 
   /* ---------- filtering & sorting ---------- */
   function computeFiltered() {
+    const words = state.q.trim().toLowerCase().split(/\s+/).filter(Boolean);
     var list = state.allImages.filter(function (im) {
-      if (state.ftsIds && !state.ftsIds.has(im.id)) return false;
+      if (!inLibrary(im) || !matchesWords(im, words)) return false;
+      if (state.source && state.source !== sourceOf(im)) return false;
+      if (state.category && state.category !== im.reference?.category) return false;
       if (state.picQuery && !state.picQuery.set.has(im.id)) return false;
       if (state.author && im.author_handle.toLowerCase() !== state.author.toLowerCase()) return false;
       if (state.year && (!im.post_date || im.post_date.slice(0, 4) !== state.year)) return false;
@@ -256,7 +276,7 @@ export const UI_JS = String.raw`
       var rank = state.picQuery.rank;
       list.sort(function (a, b) { return (rank.get(a.id) ?? 99999) - (rank.get(b.id) ?? 99999); });
     } else if (state.sort === "oldest") {
-      list.sort(function (a, b) { return a.post_date.localeCompare(b.post_date) || a.id.localeCompare(b.id); });
+      list.sort(function (a, b) { return a.post_date.localeCompare(b.post_date) || a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id); });
     } else if (state.sort === "author") {
       list.sort(function (a, b) { return a.author_handle.localeCompare(b.author_handle, undefined, { sensitivity: "base" }) || b.post_date.localeCompare(a.post_date); });
     } else if (state.sort === "shuffle") {
@@ -266,7 +286,7 @@ export const UI_JS = String.raw`
         return [im, s];
       }).sort(function (a, b) { return a[1] - b[1]; }).map(function (x) { return x[0]; });
     } else {
-      list.sort(function (a, b) { return b.post_date.localeCompare(a.post_date) || b.id.localeCompare(a.id); });
+      list.sort(function (a, b) { return b.post_date.localeCompare(a.post_date) || b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id); });
     }
     return list;
   }
@@ -282,11 +302,13 @@ export const UI_JS = String.raw`
   }
 
   function layoutGrid() {
+    if (state.layout !== "grid") { els.grid.style.height = ""; return; }
     var tiles = Array.from(els.grid.children);
     var W = els.grid.clientWidth;
     if (!tiles.length || W < 40) return;
     var gap = 6;
-    var targetH = W < 520 ? 180 : W < 900 ? 220 : 255;
+    var cols = W < 540 ? 2 : W < 800 ? 3 : W < 1070 ? 4 : Math.max(5, Math.round(W / 250));
+    var targetH = (W - (cols - 1) * gap) / (cols * 0.8);
     var rows = [];
     var row = [];
     var sumA = 0;
@@ -298,7 +320,7 @@ export const UI_JS = String.raw`
       row.push({ tile: tile, a: a });
       sumA += a;
       var naturalW = sumA * targetH + gap * (row.length - 1);
-      if (naturalW >= W) {
+      if (naturalW >= W - 0.5) {
         var h = (W - gap * (row.length - 1)) / sumA;
         rows.push({ items: row, h: h, full: true });
         row = [];
@@ -332,43 +354,10 @@ export const UI_JS = String.raw`
 
   function appendGridTiles(items, startIndex) {
     var frag = document.createDocumentFragment();
-    items.forEach(function (im, offset) {
-      var index = startIndex + offset;
-      var btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "tile";
-      btn.setAttribute("data-id", im.id);
-      btn.setAttribute("data-index", String(index));
-      btn.setAttribute("aria-label", im.title + " by " + handleOf(im.author_handle));
-
-      var img = document.createElement("img");
-      img.src = thumbUrl(im.id);
-      img.alt = im.title;
-      img.loading = index < 24 ? "eager" : "lazy";
-      img.decoding = "async";
-      img.onerror = function () {
-        if (img.src.indexOf("/thumb/") !== -1) img.src = im.media_url;
-      };
-      img.onload = function () {
-        btn.classList.add("loaded");
-        if (!aspects[im.id] && img.naturalWidth && img.naturalHeight) {
-          aspects[im.id] = Math.max(0.35, Math.min(3.2, img.naturalWidth / img.naturalHeight));
-          scheduleLayout();
-        }
-      };
-      if (img.complete) btn.classList.add("loaded");
-
-      var cap = document.createElement("span");
-      cap.className = "cap";
-      cap.textContent = handleOf(im.author_handle) + " · " + im.post_date;
-
-      btn.appendChild(img);
-      btn.appendChild(cap);
-      btn.addEventListener("click", function () { openLightboxById(im.id); });
-      frag.appendChild(btn);
-    });
+    items.forEach(function (im, offset) { frag.appendChild(buildItem(im, startIndex + offset)); });
     els.grid.appendChild(frag);
     scheduleLayout();
+    syncSelection();
   }
 
   function showMoreGrid() {
@@ -461,17 +450,17 @@ export const UI_JS = String.raw`
 
   function setQueryMode(mode) {
     if (state.qMode === mode) return;
+    clearTimeout(searchTimer);
     state.qMode = mode;
     els.qmWords.setAttribute("aria-pressed", String(mode === "words"));
     els.qmPics.setAttribute("aria-pressed", String(mode === "pics"));
     els.search.value = "";
     state.q = "";
-    state.ftsIds = null;
     state.picQuery = null;
     setStatus("");
     els.search.placeholder = mode === "pics"
       ? "Describe the picture: red poster, monochrome facade, ceramic…"
-      : "Search the catalogue";
+      : "Search images, prompts, SREF codes";
     if (mode === "pics") ensurePicWorker();
     render();
     els.search.focus();
@@ -1167,6 +1156,9 @@ export const UI_JS = String.raw`
 
   /* ---------- main render ---------- */
   function render() {
+    if (!els.lb.hidden) { needsRefresh = true; return; }
+    applyLayoutClass();
+    els.grid.classList.toggle("in-collection", !!state.collection);
     state.images = computeFiltered();
     state.total = state.images.length;
     updateFilterChrome();
@@ -1183,12 +1175,17 @@ export const UI_JS = String.raw`
     state.shown = 0;
     els.empty.hidden = state.images.length > 0;
     if (state.images.length > 0) showMoreGrid();
+    syncSelection();
   }
 
   function setView(v) {
     state.view = v;
+    els.viewMenu.hidden = true;
+    els.viewBtn.setAttribute("aria-expanded", "false");
+    $("select-mode").hidden = v !== "grid";
+    if (v !== "grid" && selecting) endSelection();
     Array.from(els.views.querySelectorAll("button")).forEach(function (b) {
-      b.setAttribute("aria-pressed", String(b.getAttribute("data-view") === v));
+      b.setAttribute("aria-checked", String(b.getAttribute("data-view") === v));
     });
     if (v !== "links") {
       LK.sel = null;
@@ -1205,6 +1202,7 @@ export const UI_JS = String.raw`
     if (idx === -1) {
       var im = state.byId.get(id);
       if (!im) return;
+      needsRefresh = true;
       state.images = [im].concat(state.images);
       idx = 0;
     }
@@ -1213,15 +1211,20 @@ export const UI_JS = String.raw`
 
   function openLightbox(index) {
     if (index < 0 || index >= state.images.length) return;
+    if (els.lb.hidden) {
+      lightboxOrigin = document.activeElement;
+      document.querySelector(".top").inert = true;
+      document.querySelector(".layout").inert = true;
+    }
     state.lightboxIndex = index;
     var im = state.images[index];
-    els.lbImage.src = im.media_url;
+    if (im.media_url) els.lbImage.src = im.media_url;
+    else els.lbImage.removeAttribute("src");
     els.lbImage.alt = im.title;
     els.lbTitle.textContent = im.title;
     els.lbMeta.textContent = handleOf(im.author_handle) + " · " + im.post_date;
     els.lbDesc.textContent = im.visual_description || "";
     els.lbPost.textContent = im.post_text || "—";
-    els.lbLink.href = im.post_url;
     els.lbCount.textContent = (index + 1) + " / " + state.images.length;
     els.lbTags.innerHTML = (im.topic_tags || []).map(function (tag) {
       return '<button type="button" data-lb-tag="' + escapeHtml(tag) + '">' + escapeHtml(tag) + "</button>";
@@ -1257,7 +1260,10 @@ export const UI_JS = String.raw`
 
     els.lb.hidden = false;
     els.lb.classList.add("open");
-    els.lb.classList.remove("drawer-open");
+    els.lb.classList.remove("sheet-collapsed");
+    els.lbSheet.setAttribute("aria-expanded", "true");
+    $("lb-drawer-body").scrollTop = 0;
+    if (!els.lb.contains(document.activeElement)) els.lbClose.focus({ preventScroll: true });
     document.body.style.overflow = "hidden";
   }
 
@@ -1266,6 +1272,11 @@ export const UI_JS = String.raw`
     els.lb.hidden = true;
     state.lightboxIndex = -1;
     document.body.style.overflow = "";
+    document.querySelector(".top").inert = false;
+    document.querySelector(".layout").inert = false;
+    if (location.hash.startsWith("#ref=")) history.replaceState(null, "", location.pathname + location.search);
+    if (needsRefresh) { needsRefresh = false; renderKeepScroll(); }
+    if (lightboxOrigin?.isConnected) lightboxOrigin.focus({ preventScroll: true });
   }
 
   function stepLightbox(delta) {
@@ -1277,43 +1288,27 @@ export const UI_JS = String.raw`
   /* ---------- mobile rail ---------- */
   function openRail() {
     els.rail.classList.add("open");
+    els.railClose.focus();
+    document.body.classList.add("filter-open");
     els.scrim.hidden = false;
     els.filtersBtn.setAttribute("aria-expanded", "true");
   }
   function closeRail() {
     els.rail.classList.remove("open");
+    document.body.classList.remove("filter-open");
     els.scrim.hidden = true;
     els.filtersBtn.setAttribute("aria-expanded", "false");
   }
 
-  /* ---------- Words FTS5 search ---------- */
+  // The catalogue is already in memory. Match every image, including references
+  // beyond the public paged API's 96-result cap.
   var searchTimer = 0;
-  async function runWordsSearch(q) {
-    var seq = ++requestSeq;
-    if (!q) {
-      state.ftsIds = null;
-      setStatus("");
-      render();
-      return;
-    }
-    try {
-      var res = await api("/api/images?limit=96&page=1&q=" + encodeURIComponent(q));
-      if (seq !== requestSeq) return;
-      var ids = new Set((res.images || []).map(function (im) { return im.id; }));
-      state.ftsIds = ids;
-      setStatus("");
-      render();
-    } catch (e) {
-      if (seq !== requestSeq) return;
-      // fallback client-side substring search
-      var low = q.toLowerCase();
-      state.ftsIds = new Set(state.allImages.filter(function (im) {
-        return (im.title + " " + im.visual_description + " " + im.author_handle + " " + (im.post_text || "") + " " + (im.topic_tags || []).join(" ")).toLowerCase().indexOf(low) !== -1;
-      }).map(function (im) { return im.id; }));
-      render();
-    }
+  function runWordsSearch(q) {
+    state.q = q;
+    setStatus("");
+    render();
+    window.scrollTo({top: 0});
   }
-
 
   /* ---------- Curation: likes, collections, tag editing, layouts ---------- */
   var LAYOUTS = ["grid", "list", "cards", "headlines", "moodboard"];
@@ -1371,7 +1366,8 @@ export const UI_JS = String.raw`
     return '<button type="button" class="coll-btn' + (n ? " in-coll" : "") + '" data-coll-for="' + escapeHtml(im.id) + '" aria-haspopup="dialog" aria-expanded="false" aria-label="Add to collection" title="Add to collection">' + PLUS_SVG + (n ? '<span class="cn">' + n + "</span>" : "") + "</button>";
   }
   function toolsHtml(im) {
-    return '<span class="tile-tools">' + likeBtnHtml(im) + collBtnHtml(im) + "</span>";
+    const copy = im.reference?.prompt ? '<button type="button" class="ic quick-copy" data-copy-ref="' + escapeHtml(im.id) + '" aria-label="Copy original prompt" title="Copy original prompt">' + uiIcon("copy") + '</button>' : "";
+    return '<span class="tile-tools">' + copy + likeBtnHtml(im) + collBtnHtml(im) + "</span>";
   }
   function tagsHtml(im, withAdd) {
     var tags = im.topic_tags || [];
@@ -1382,6 +1378,12 @@ export const UI_JS = String.raw`
     return html;
   }
   function makeImg(im, index) {
+    if (!im.media_url) {
+      const fallback = document.createElement("span");
+      fallback.className = "text-ref";
+      fallback.textContent = im.title + " · Preview unavailable";
+      return fallback;
+    }
     var img = document.createElement("img");
     img.src = thumbUrl(im.id);
     img.alt = im.title || "";
@@ -1401,8 +1403,8 @@ export const UI_JS = String.raw`
     var lay = state.layout;
     var id = escapeHtml(im.id);
     var title = escapeHtml(im.title || "Untitled");
-    var author = escapeHtml(handleOf(im.author_handle));
-    var date = escapeHtml(im.post_date || "");
+    var author = escapeHtml(credit(im));
+    var date = escapeHtml(im.post_date || im.reference?.category || "");
     var el;
     if (lay === "list") {
       el = htmlToEl('<article class="lrow" data-id="' + id + '">' +
@@ -1421,6 +1423,12 @@ export const UI_JS = String.raw`
         '<div class="row-tags">' + tagsHtml(im, true) + "</div>" +
         '<div class="card-foot"><span class="row-author">' + author + " · " + date + '</span><span class="row-acts">' + likeBtnHtml(im) + collBtnHtml(im) + "</span></div></div></article>");
       el.querySelector(".crow-thumb").appendChild(makeImg(im, index));
+      if (im.reference?.prompt) {
+        el.querySelector(".card-desc").textContent = im.reference.notes || im.reference.prompt;
+        el.querySelector(".card-body").insertAdjacentHTML("beforeend", '<div class="card-ref"><code>' +
+          escapeHtml(im.reference.sref ? "--sref " + im.reference.sref : "Prompt reference") +
+          '</code><button type="button" class="mini-link" data-copy-ref="' + id + '">Copy prompt</button></div>');
+      }
     } else if (lay === "headlines") {
       el = htmlToEl('<article class="hrow" data-id="' + id + '">' +
         '<button type="button" class="hrow-thumb" data-open aria-label="Open ' + title + '"></button>' +
@@ -1439,7 +1447,7 @@ export const UI_JS = String.raw`
       el.setAttribute("data-id", im.id);
       el.setAttribute("role", "button");
       el.setAttribute("tabindex", "0");
-      el.setAttribute("aria-label", (im.title || "") + " by " + handleOf(im.author_handle));
+      el.setAttribute("aria-label", (im.title || "") + " · " + credit(im));
       var img = makeImg(im, index);
       img.onload = function () {
         el.classList.add("loaded");
@@ -1451,7 +1459,7 @@ export const UI_JS = String.raw`
       if (img.complete) el.classList.add("loaded");
       var cap = document.createElement("span");
       cap.className = "cap";
-      cap.textContent = handleOf(im.author_handle) + " · " + im.post_date;
+      cap.textContent = caption(im);
       el.appendChild(img);
       el.appendChild(cap);
       el.insertAdjacentHTML("beforeend", toolsHtml(im));
@@ -1460,9 +1468,7 @@ export const UI_JS = String.raw`
         if ((e.key === "Enter" || e.key === " ") && e.target === el) { e.preventDefault(); openLightboxById(im.id); }
       });
     }
-    if (lay === "moodboard") {
-      el.addEventListener("click", function (e) { if (!e.target.closest(".tile-tools")) openLightboxById(im.id); });
-    } else if (lay !== "grid") {
+    if (lay !== "grid") {
       wireOpen(el, im.id);
     }
     syncItemFlags(el, im);
@@ -1510,24 +1516,12 @@ export const UI_JS = String.raw`
     });
   }
 
-  /* layout override of tile append + layout */
-  appendGridTiles = function (items, startIndex) {
-    var frag = document.createDocumentFragment();
-    items.forEach(function (im, offset) { frag.appendChild(buildItem(im, startIndex + offset)); });
-    els.grid.appendChild(frag);
-    scheduleLayout();
-  };
-  var baseLayoutGrid = layoutGrid;
-  layoutGrid = function () {
-    if (state.layout !== "grid") { els.grid.style.height = ""; return; }
-    baseLayoutGrid();
-  };
   function applyLayoutClass() {
     LAYOUTS.forEach(function (l) { els.grid.classList.toggle("lay-" + l, l === state.layout); });
     if (state.layout !== "grid") els.grid.style.height = "";
-    if (els.viewBtn) els.viewBtn.textContent = LAYOUT_LABEL[state.layout];
+    if (els.viewBtn) els.viewBtn.textContent = isCanvasView() ? state.view[0].toUpperCase() + state.view.slice(1) : LAYOUT_LABEL[state.layout];
     if (els.viewMenu) Array.from(els.viewMenu.querySelectorAll("button[data-layout]")).forEach(function (b) {
-      b.setAttribute("aria-checked", String(b.getAttribute("data-layout") === state.layout));
+      b.setAttribute("aria-checked", String(!isCanvasView() && b.getAttribute("data-layout") === state.layout));
     });
   }
   function setLayout(l) {
@@ -1562,7 +1556,7 @@ export const UI_JS = String.raw`
     likeBusy[id] = false;
     refreshItemDom(id);
     renderLibrary();
-    if (state.likedOnly && !im.liked) renderKeepScroll();
+    if (state.likedOnly && !im.liked) { refreshFacets(); renderKeepScroll(); }
   }
   function renderKeepScroll() {
     var y = window.scrollY;
@@ -1575,13 +1569,7 @@ export const UI_JS = String.raw`
   }
 
   /* ---------- library & collections rail ---------- */
-  function renderLibrary() {
-    if (!els.libraryList) return;
-    var all = !state.likedOnly && !state.collection;
-    els.libraryList.innerHTML =
-      '<button class="rail-row" type="button" data-lib="all" aria-pressed="' + all + '"><span class="t">All</span><span class="n">' + state.allImages.length + "</span></button>" +
-      '<button class="rail-row" type="button" data-lib="liked" aria-pressed="' + state.likedOnly + '"><span class="t">♥ Liked</span><span class="n">' + likedCount() + "</span></button>";
-  }
+  ${LIBRARY_JS}
   function renderCollections() {
     if (!els.collList) return;
     recountCollections();
@@ -1593,7 +1581,7 @@ export const UI_JS = String.raw`
         var edit = state.railEdit && state.railEdit.id === c.id ? state.railEdit.mode : "";
         var cid = escapeHtml(c.id);
         var html = '<div class="coll-item' + (active ? " active" : "") + '" data-coll-item="' + cid + '"><div class="coll-line">' +
-          '<button class="rail-row" type="button" data-coll="' + cid + '" aria-pressed="' + active + '"><span class="t">' + escapeHtml(c.name) + '</span><span class="n">' + (c.image_count || 0) + "</span></button>" +
+          '<button class="rail-row" type="button" data-coll="' + cid + '" aria-pressed="' + active + '">' + uiIcon("folder") + '<span class="t">' + escapeHtml(c.name) + '</span><span class="n">' + (c.image_count || 0) + "</span></button>" +
           '<button class="coll-menu-btn" type="button" data-coll-menu="' + cid + '" aria-label="Collection options" aria-expanded="' + (edit ? "true" : "false") + '">⋯</button></div>';
         if (edit === "menu") {
           html += '<div class="coll-edit"><div class="acts"><button class="mini-link" type="button" data-coll-rename="' + cid + '">Rename</button><button class="mini-link danger" type="button" data-coll-del="' + cid + '">Delete</button><button class="mini-link muted" type="button" data-coll-cancel>Close</button></div></div>';
@@ -1672,31 +1660,37 @@ export const UI_JS = String.raw`
     } finally {
       refreshItemDom(imageId);
       renderCollections();
+      if (state.collection === collId) refreshFacets();
       renderPop();
     }
   }
 
   /* ---------- tags ---------- */
-  function recomputeTags() {
-    var counts = {};
-    state.allImages.forEach(function (im) {
-      var seen = {};
+  function countTags(images) {
+    var counts = Object.create(null);
+    images.forEach(function (im) {
+      var seen = Object.create(null);
       (im.topic_tags || []).forEach(function (t) { if (seen[t]) return; seen[t] = 1; counts[t] = (counts[t] || 0) + 1; });
     });
-    state.allTags = Object.keys(counts).map(function (t) { return { tag: t, count: counts[t] }; })
+    return Object.keys(counts).map(function (t) { return { tag: t, count: counts[t] }; })
       .sort(function (a, b) { return b.count - a.count || a.tag.localeCompare(b.tag, undefined, { sensitivity: "base" }); });
-    // drop filters on tags that no longer exist
-    var existing = {};
+  }
+  function recomputeTags() {
+    state.allTags = countTags(state.allImages);
+    // Keep suggestions global when adding new tags, even in one collection.
+    $("tag-options").replaceChildren(...state.allTags.map(row => new Option(row.tag, row.tag)));
+    var existing = Object.create(null);
     state.allTags.forEach(function (r) { existing[r.tag] = 1; });
     state.tags = state.tags.filter(function (t) { return existing[t]; });
-    renderTags();
   }
   async function saveTags(id, payload) {
     var im = state.byId.get(id);
     if (!im) throw new Error("Image not found");
     var res = await apiSend("/api/images/" + encodeURIComponent(id) + "/tags", "PATCH", payload);
     im.topic_tags = res.topic_tags || [];
+    searchCache.delete(im);
     recomputeTags();
+    refreshFacets();
     refreshRowTags(id);
     if (state.lightboxIndex >= 0 && state.images[state.lightboxIndex] && state.images[state.lightboxIndex].id === id) renderLbTags(im);
     render();
@@ -1765,6 +1759,7 @@ export const UI_JS = String.raw`
     renderLbTags(im);
     syncLightboxCuration(im);
     els.lbLink.textContent = sourceLabel(im.post_url);
+    showReference(im);
     if (prevId !== im.id) {
       setLbMsg(""); setLbMsg("", "coll");
       els.lbTagInput.value = ""; els.lbTagSugg.innerHTML = "";
@@ -1772,48 +1767,19 @@ export const UI_JS = String.raw`
     }
   };
 
-  /* ---------- filter integration ---------- */
-  var baseComputeFiltered = computeFiltered;
-  computeFiltered = function () {
-    var list = baseComputeFiltered();
-    if (state.likedOnly) list = list.filter(function (im) { return !!im.liked; });
-    if (state.collection) list = list.filter(function (im) { return collsOf(im).indexOf(state.collection) !== -1; });
-    return list;
-  };
-  var baseUpdateFilterChrome = updateFilterChrome;
-  updateFilterChrome = function () {
-    baseUpdateFilterChrome();
-    var extra = [];
-    if (state.likedOnly) extra.push('<button class="active-chip" type="button" data-clear="liked">Liked ×</button>');
-    if (state.collection) {
-      var c = collById(state.collection);
-      extra.push('<button class="active-chip" type="button" data-clear="collection">Collection: ' + escapeHtml(c ? c.name : "—") + " ×</button>");
-    }
-    if (extra.length) {
-      els.activeItems.insertAdjacentHTML("afterbegin", extra.join(""));
-      els.activeBar.hidden = false;
-      var count = state.tags.length + (state.author ? 1 : 0) + (state.year ? 1 : 0) + (state.q ? 1 : 0) + (state.picQuery ? 1 : 0) + (state.trait !== null ? 1 : 0) + extra.length;
-      els.clear.hidden = false;
-      els.filtersBadge.hidden = false;
-      els.filtersBadge.textContent = String(count);
-    }
-    renderLibrary();
-  };
-  var baseClearAllFilters = clearAllFilters;
-  clearAllFilters = function () {
-    state.likedOnly = false;
-    state.collection = "";
-    baseClearAllFilters();
-    renderCollections();
-  };
-  var baseRender = render;
-  render = function () {
-    applyLayoutClass();
-    baseRender();
-  };
+  ${SELECTION_JS}
+  ${UPLOAD_JS}
+  ${COMPOSER_JS}
+  ${PROMPT_JS}
 
   /* ---------- wiring: curation ---------- */
   els.grid.addEventListener("click", function (e) {
+    const copy = e.target.closest("[data-copy-ref]");
+    if (copy) {
+      const im = state.byId.get(copy.dataset.copyRef);
+      copyText(im.reference.prompt, copy, notify);
+      return;
+    }
     var like = e.target.closest("[data-like]");
     if (like) { e.stopPropagation(); toggleLike(like.getAttribute("data-like")); return; }
     var cb = e.target.closest("[data-coll-for]");
@@ -1867,11 +1833,7 @@ export const UI_JS = String.raw`
   if (els.libraryList) els.libraryList.addEventListener("click", function (e) {
     var b = e.target.closest("[data-lib]");
     if (!b) return;
-    var lib = b.getAttribute("data-lib");
-    if (lib === "all") { state.likedOnly = false; state.collection = ""; }
-    else state.likedOnly = !state.likedOnly;
-    renderCollections();
-    render();
+    changeLibrary(b.getAttribute("data-lib"));
   });
 
   if (els.collNewBtn) els.collNewBtn.addEventListener("click", function () {
@@ -1902,9 +1864,7 @@ export const UI_JS = String.raw`
       var b;
       if ((b = e.target.closest("[data-coll]"))) {
         var id = b.getAttribute("data-coll");
-        state.collection = state.collection === id ? "" : id;
-        state.railEdit = null;
-        renderCollections(); render();
+        changeLibrary("all", state.collection === id ? "" : id);
         return;
       }
       if ((b = e.target.closest("[data-coll-menu]"))) {
@@ -1922,10 +1882,9 @@ export const UI_JS = String.raw`
           await apiSend("/api/collections/" + encodeURIComponent(did), "DELETE");
           state.collections = state.collections.filter(function (c) { return c.id !== did; });
           state.allImages.forEach(function (im) { var ids = collsOf(im); var k = ids.indexOf(did); if (k !== -1) ids.splice(k, 1); });
-          if (state.collection === did) state.collection = "";
+          if (state.collection === did) { state.collection = ""; refreshFacets(); }
           state.railEdit = null;
           renderCollections(); render();
-          state.images.forEach(function () {});
           Array.from(els.grid.querySelectorAll("[data-id]")).forEach(function (el) { var im = state.byId.get(el.getAttribute("data-id")); if (im) refreshItemDom(im.id); });
         } catch (err) {
           var box = b.closest(".coll-edit"); var er = box && box.querySelector(".inline-err");
@@ -1950,14 +1909,6 @@ export const UI_JS = String.raw`
       } catch (err) { er.textContent = err.message; }
     });
   }
-
-  els.activeItems.addEventListener("click", function (e) {
-    var btn = e.target.closest("button");
-    if (!btn) return;
-    var c = btn.getAttribute("data-clear");
-    if (c === "liked") { state.likedOnly = false; render(); }
-    else if (c === "collection") { state.collection = ""; renderCollections(); render(); }
-  });
 
   /* popover wiring */
   if (els.collPop) {
@@ -2058,6 +2009,7 @@ export const UI_JS = String.raw`
   });
 
   document.addEventListener("keydown", function (event) {
+    if (document.querySelector("dialog[open]")) return;
     if (event.key === "Escape") {
       if (popFor) closePop();
       if (els.viewMenu && !els.viewMenu.hidden) { els.viewMenu.hidden = true; els.viewBtn.setAttribute("aria-expanded", "false"); }
@@ -2104,10 +2056,10 @@ export const UI_JS = String.raw`
       if (v) runPicSearch(v);
     }
     if (e.key === "Escape") {
+      clearTimeout(searchTimer);
       els.search.value = "";
       state.q = "";
-      state.ftsIds = null;
-      state.picQuery = null;
+        state.picQuery = null;
       setStatus("");
       els.search.blur();
       render();
@@ -2136,6 +2088,8 @@ export const UI_JS = String.raw`
   });
 
   els.sortBtn.addEventListener("click", function () {
+    els.viewMenu.hidden = true;
+    els.viewBtn.setAttribute("aria-expanded", "false");
     var open = !els.sortMenu.hidden;
     els.sortMenu.hidden = open;
     els.sortBtn.setAttribute("aria-expanded", String(!open));
@@ -2161,6 +2115,14 @@ export const UI_JS = String.raw`
     }
   });
 
+  $("tag-search").addEventListener("click", () => {
+    const search = $("tag-find");
+    search.hidden = !search.hidden;
+    $("tag-search").setAttribute("aria-expanded", String(!search.hidden));
+    if (!search.hidden) search.focus();
+    else { search.value = ""; renderTags(); }
+  });
+  $("tag-find").addEventListener("input", renderTags);
   els.tagList.addEventListener("click", function (e) {
     var btn = e.target.closest("button[data-tag]");
     if (!btn) return;
@@ -2209,8 +2171,9 @@ export const UI_JS = String.raw`
   });
 
   function clearAllFilters() {
+    clearTimeout(searchTimer);
+    state.source = state.category = "";
     state.q = "";
-    state.ftsIds = null;
     state.picQuery = null;
     state.author = "";
     state.year = "";
@@ -2218,19 +2181,19 @@ export const UI_JS = String.raw`
     state.tags = [];
     els.search.value = "";
     setStatus("");
-    renderTags();
-    renderYears();
-    renderAuthors();
+    refreshFacets();
     render();
   }
   els.clear.addEventListener("click", clearAllFilters);
+  els.showing.addEventListener("click", clearAllFilters);
 
   els.activeItems.addEventListener("click", function (e) {
     var btn = e.target.closest("button");
     if (!btn) return;
     var c = btn.getAttribute("data-clear");
     var ct = btn.getAttribute("data-clear-tag");
-    if (c === "q") { state.q = ""; state.ftsIds = null; els.search.value = ""; }
+    if (c === "q") { clearTimeout(searchTimer); state.q = ""; els.search.value = ""; }
+    else if (c === "source" || c === "category") { state[c] = ""; refreshFacets(); }
     else if (c === "pic") { state.picQuery = null; els.search.value = ""; setStatus(""); }
     else if (c === "trait") { state.trait = null; }
     else if (c === "year") { state.year = ""; renderYears(); }
@@ -2259,7 +2222,10 @@ export const UI_JS = String.raw`
   els.lbClose.addEventListener("click", closeLightbox);
   els.lbPrev.addEventListener("click", function () { stepLightbox(-1); });
   els.lbNext.addEventListener("click", function () { stepLightbox(1); });
-  els.lbSheet.addEventListener("click", function () { els.lb.classList.toggle("drawer-open"); });
+  els.lbSheet.addEventListener("click", function () {
+    const collapsed = els.lb.classList.toggle("sheet-collapsed");
+    els.lbSheet.setAttribute("aria-expanded", String(!collapsed));
+  });
   els.lb.addEventListener("click", function (e) {
     if (e.target === els.lb || e.target.classList.contains("lb-stage")) closeLightbox();
   });
@@ -2287,20 +2253,23 @@ export const UI_JS = String.raw`
   });
 
   document.addEventListener("keydown", function (event) {
+    if (document.querySelector("dialog[open]")) return;
     var lbOpen = els.lb.classList.contains("open");
     if (lbOpen) {
       if (event.key === "Escape") closeLightbox();
+      if (/^(INPUT|TEXTAREA|SELECT)$/.test(event.target.tagName)) return;
       if (event.key === "ArrowLeft") stepLightbox(-1);
       if (event.key === "ArrowRight") stepLightbox(1);
       return;
     }
     if (event.key === "Escape") {
-      if (els.rail.classList.contains("open")) closeRail();
+      if (els.rail.classList.contains("open")) { closeRail(); els.filtersBtn.focus(); }
+      else if (selecting) endSelection();
       if (!els.sortMenu.hidden) els.sortMenu.hidden = true;
       if (state.view === "links" && LK.sel) linksSelect(null);
     }
     var tag = (event.target && event.target.tagName) || "";
-    if (event.key === "/" && tag !== "INPUT" && tag !== "TEXTAREA" && tag !== "SELECT") {
+    if (((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") || (event.key === "/" && !["INPUT","TEXTAREA","SELECT"].includes(tag))) {
       event.preventDefault();
       els.search.focus();
       els.search.select();
@@ -2348,31 +2317,27 @@ export const UI_JS = String.raw`
   wireCanvas();
 
   /* ---------- boot ---------- */
-  Promise.all([
-    api("/api/catalogue"),
-    api("/api/tags"),
-    api("/api/authors"),
-    api("/api/years"),
-    api("/visual/index.json").catch(function () { return null; })
-  ]).then(function (results) {
-    var cat = results[0], tRes = results[1], aRes = results[2], yRes = results[3], vRes = results[4];
+  api("/api/catalogue").then(async function (cat) {
     state.allImages = cat.images || [];
-    state.catalogueTotal = state.allImages.length;
-    state.byId = new Map(state.allImages.map(function (im) { return [im.id, im]; }));
-    state.allTags = tRes.tags || [];
-    state.allAuthors = aRes.authors || [];
-    state.allYears = yRes.years || [];
     state.collections = cat.collections || [];
-    state.allImages.forEach(function (im) { im.liked = !!im.liked; if (!Array.isArray(im.collection_ids)) im.collection_ids = []; });
-    if (vRes) initVisualIndex(vRes);
-    renderTags();
-    renderYears();
-    renderAuthors();
-    renderCollections();
+    state.hasIndex = cat.visual;
+    if (location.hash === "#atlas" || (state.allImages.length && state.allImages.every(im => kindOf(im) === "atlas"))) {
+      state.scope = "atlas";
+    }
+    refreshArchive();
     setStatus("");
     render();
+    openFromHash();
+    document.querySelector(".qmode").hidden = !cat.pictures;
+    if (cat.visual) {
+      try {
+        initVisualIndex(await api("/visual/index.json"));
+        els.views.hidden = !VI;
+        scheduleLayout();
+      } catch { notify("Visual index unavailable. Image browsing still works."); }
+    }
   }).catch(function () {
-    setStatus("Could not load the catalogue.", true);
+    setStatus("Could not load the catalogue. Refresh to try again.", true);
   });
 })();
 `;

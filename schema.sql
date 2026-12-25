@@ -71,3 +71,27 @@ CREATE TABLE IF NOT EXISTS collection_items (
 );
 
 CREATE INDEX IF NOT EXISTS idx_collection_items_image ON collection_items (image_id);
+
+-- Inspiration archive. Keep these additive migrations in sync with lib/references.js.
+CREATE TABLE IF NOT EXISTS image_references (
+    image_id TEXT PRIMARY KEY REFERENCES images(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK(kind IN ('atlas','upload','post')),
+    atlas_id TEXT UNIQUE,
+    source TEXT NOT NULL DEFAULT '',
+    source_collection TEXT NOT NULL DEFAULT '',
+    category TEXT NOT NULL DEFAULT '',
+    image_count INTEGER NOT NULL DEFAULT 1,
+    sref TEXT NOT NULL DEFAULT '',
+    profile TEXT NOT NULL DEFAULT '',
+    prompt TEXT NOT NULL DEFAULT '',
+    notes TEXT NOT NULL DEFAULT ''
+  );
+
+CREATE TABLE IF NOT EXISTS saved_prompts (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    draft TEXT NOT NULL CHECK(json_valid(draft)),
+    updated_at TEXT NOT NULL
+  );
+
+CREATE INDEX IF NOT EXISTS idx_catalogue_order ON images(post_date DESC, created_at DESC, id DESC);

@@ -1,3 +1,7 @@
+import { HEADER, FACETS, TOOLBAR, DETAIL, icon } from "./ui/shell.js";
+import { DIALOGS } from "./ui/dialogs.js";
+import { InputError, REFERENCE_SCHEMA, REFERENCE_FIELDS, parseMetadata, parseDraft, referenceFromRow } from "./lib/references.js";
+import { insertReferences, readAtlasBatch, uploadMetadata } from "./lib/library.js";
 import { UI_CSS } from "./ui/styles.js";
 import { UI_JS } from "./ui/gallery.js";
 
@@ -319,7 +323,8 @@ function toGalleryImage(row) {
     height: row.height,
     post_date: row.post_date,
     created_at: row.created_at,
-    media_url: mediaUrl(row.r2_key),
+    media_url: row.r2_key ? mediaUrl(row.r2_key) : null,
+    reference: referenceFromRow(row),
     liked: !!row.liked,
     liked_at: row.liked_at ?? null
   };
@@ -363,12 +368,13 @@ function orderBy(sort) {
 function buildWhere(filters) {
   const clauses = [];
   const binds = [];
-  let joinFts = false;
   const fts = filters.q ? toFtsQuery(filters.q) : null;
   if (fts) {
-    joinFts = true;
-    clauses.push("images_fts MATCH ?");
-    binds.push(fts);
+    clauses.push(`(images.rowid IN (SELECT rowid FROM images_fts WHERE images_fts MATCH ?)
+      OR images.id IN (SELECT image_id FROM image_references
+         WHERE instr(lower(source || ' ' || source_collection || ' ' || category || ' ' ||
+           sref || ' ' || profile || ' ' || prompt || ' ' || notes), lower(?)) > 0))`);
+    binds.push(fts, filters.q.trim());
   }
   if (filters.author) {
     clauses.push("LOWER(images.author_handle) = LOWER(?)");
@@ -396,21 +402,21 @@ function buildWhere(filters) {
   }
   return {
     sql: clauses.length ? `WHERE ${clauses.join(" AND ")}` : "",
-    binds,
-    joinFts
+    binds
   };
 }
 async function handleListImages(request, env) {
   const url = new URL(request.url);
   const filters = readFilters(url);
   const where = buildWhere(filters);
-  const from = where.joinFts ? "FROM images JOIN images_fts ON images.rowid = images_fts.rowid" : "FROM images";
+  await ensureCurationSchema(env);
+  const from = "FROM images LEFT JOIN image_references r ON r.image_id = images.id";
   const countStmt = env.DB.prepare(`SELECT COUNT(*) AS total ${from} ${where.sql}`).bind(...where.binds);
   const countRow = await countStmt.first();
   const total = countRow?.total ?? 0;
   const offset = (filters.page - 1) * filters.limit;
   const listStmt = env.DB.prepare(
-    `SELECT images.* ${from} ${where.sql} ORDER BY ${orderBy(filters.sort)} LIMIT ? OFFSET ?`
+    `SELECT images.*, ${REFERENCE_FIELDS} ${from} ${where.sql} ORDER BY ${orderBy(filters.sort)} LIMIT ? OFFSET ?`
   ).bind(...where.binds, filters.limit, offset);
   const { results } = await listStmt.all();
   return json({
@@ -421,13 +427,15 @@ async function handleListImages(request, env) {
     has_more: offset + (results?.length ?? 0) < total
   });
 }
+async function readImage(env, id) {
+  await ensureCurationSchema(env);
+  const row = await env.DB.prepare(`SELECT i.*, ${REFERENCE_FIELDS}
+    FROM images i LEFT JOIN image_references r ON r.image_id = i.id WHERE i.id = ?`).bind(id).first();
+  return row ? toGalleryImage(row) : null;
+}
 async function handleGetImage(env, id) {
-  const row = await env.DB.prepare("SELECT * FROM images WHERE id = ?").bind(id).first();
-  if (!row) return json({ error: "Not found" }, 404);
-  const image = toGalleryImage(row);
-  image.liked = !!row.liked;
-  image.liked_at = row.liked_at ?? null;
-  return json({ image });
+  const image = await readImage(env, id);
+  return image ? json({ image }) : notFound();
 }
 async function handleTags(env) {
   const { results } = await env.DB.prepare(
@@ -458,54 +466,47 @@ async function handleYears(env) {
   return json({ years: results ?? [] });
 }
 async function handleCatalogue(env) {
-  const { results } = await env.DB.prepare(
-    `SELECT id, title, visual_description, topic_tags, author_handle, post_text, post_url, r2_key, post_date, width, height
-     FROM images
-     ORDER BY post_date DESC, created_at DESC, id DESC`
-  ).all();
+  await ensureCurationSchema(env);
+  const db = env.DB;
+  const [members, cols, visual, clip] = await Promise.all([
+    db.prepare("SELECT collection_id, image_id FROM collection_items").all(),
+    db.prepare(`SELECT c.id, c.name, c.description, c.created_at, c.updated_at,
+      (SELECT COUNT(*) FROM collection_items ci JOIN images i ON i.id = ci.image_id WHERE ci.collection_id = c.id) AS image_count
+      FROM collections c ORDER BY c.name COLLATE NOCASE ASC, c.created_at ASC`).all(),
+    env.IMAGES_BUCKET.head("visual/index.json").catch(() => null),
+    env.IMAGES_BUCKET.head("clip/manifest.json").catch(() => null)
+  ]);
   const memberships = new Map();
-  let collections = [];
-  try {
-    await ensureCurationSchema(env);
-    const mem = await env.DB.prepare("SELECT collection_id, image_id FROM collection_items").all();
-    for (const m of mem.results ?? []) {
-      if (!memberships.has(m.image_id)) memberships.set(m.image_id, []);
-      memberships.get(m.image_id).push(m.collection_id);
-    }
-    const cols = await env.DB.prepare(
-      `SELECT c.id, c.name, c.description, c.created_at, c.updated_at,
-         (SELECT COUNT(*) FROM collection_items ci JOIN images i ON i.id = ci.image_id WHERE ci.collection_id = c.id) AS image_count
-       FROM collections c ORDER BY c.name COLLATE NOCASE ASC, c.created_at ASC`
-    ).all();
-    collections = cols.results ?? [];
-  } catch (e) {
-    console.error(JSON.stringify({ message: "curation catalogue read failed", error: String(e) }));
+  for (const m of members.results) {
+    if (!memberships.has(m.image_id)) memberships.set(m.image_id, []);
+    memberships.get(m.image_id).push(m.collection_id);
   }
-  const likedMap = new Map();
-  try {
-    const lk = await env.DB.prepare("SELECT id, liked, liked_at FROM images WHERE liked = 1").all();
-    for (const r of lk.results ?? []) likedMap.set(r.id, r.liked_at ?? null);
-  } catch {}
-  return json({
-    collections,
-    images: (results ?? []).map((row) => ({
-      id: row.id,
-      title: row.title,
-      visual_description: row.visual_description,
-      topic_tags: parseTags(row.topic_tags),
-      author_handle: row.author_handle,
-      post_text: row.post_text,
-      post_url: row.post_url,
-      r2_key: row.r2_key,
-      width: row.width,
-      height: row.height,
-      post_date: row.post_date,
-      media_url: mediaUrl(row.r2_key),
-      liked: likedMap.has(row.id),
-      liked_at: likedMap.get(row.id) ?? null,
-      collection_ids: memberships.get(row.id) ?? []
-    }))
+  // Keep the existing single-response API without holding all prompts and their
+  // JSON encodings twice in the isolate. The tuple cursor matches the SQL index.
+  const page = 500;
+  let cursor;
+  const stream = new ReadableStream({
+    async pull(controller) {
+      const sql = `SELECT i.id, i.title, i.visual_description, i.topic_tags, i.author_handle, i.post_text, i.post_url,
+          i.r2_key, i.width, i.height, i.post_date, i.created_at, i.liked, i.liked_at, ${REFERENCE_FIELDS}
+        FROM images i LEFT JOIN image_references r ON r.image_id = i.id
+        ${cursor ? "WHERE (i.post_date,i.created_at,i.id) < (?, ?, ?)" : ""}
+        ORDER BY i.post_date DESC, i.created_at DESC, i.id DESC LIMIT ?`;
+      const { results } = await db.prepare(sql).bind(...(cursor || []), page).all();
+      let chunk = cursor ? "" : `{"collections":${JSON.stringify(cols.results)},"visual":${!!visual},"pictures":${!!clip},"images":[`;
+      for (const row of results) {
+        const image = toGalleryImage(row);
+        image.collection_ids = memberships.get(row.id) || [];
+        if (cursor) chunk += ",";
+        chunk += JSON.stringify(image);
+        cursor = [row.post_date, row.created_at, row.id];
+      }
+      const done = results.length < page;
+      controller.enqueue(encoder.encode(chunk + (done ? "]}" : "")));
+      if (done) controller.close();
+    }
   });
+  return new Response(stream, { headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" } });
 }
 async function handleStats(env) {
   const totals = await env.DB.prepare(
@@ -568,7 +569,8 @@ async function ensureCurationSchema(env) {
           added_at TEXT NOT NULL,
           PRIMARY KEY (collection_id, image_id)
         )`),
-        env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_collection_items_image ON collection_items(image_id)")
+        env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_collection_items_image ON collection_items(image_id)"),
+        ...REFERENCE_SCHEMA.map(sql => env.DB.prepare(sql))
       ]);
     })().catch((e) => {
       schemaReady = null;
@@ -871,6 +873,132 @@ async function routeCuration(request, env, pathname) {
   }
   return null;
 }
+
+// Session curation and token-only Atlas migration deliberately use separate
+// endpoints. Source URLs are attribution only. They are never fetched here.
+async function handleUpload(request, env) {
+  const limit = MAX_IMAGE_BYTES + 128 * 1024;
+  const length = Number(request.headers.get("content-length"));
+  if (!length || length > limit) return json({ error: "Choose a file up to 20 MB" }, 413);
+  let form, input;
+  try {
+    form = await request.formData();
+    input = JSON.parse(form.get("metadata"));
+  } catch {
+    return badRequest("Expected a file and its metadata");
+  }
+  const file = form.get("file");
+  if (!file || typeof file === "string" || !file.size) return badRequest("Choose an image");
+  if (file.size > MAX_IMAGE_BYTES) return json({ error: "Choose a file up to 20 MB" }, 413);
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const type = sniffImageType(bytes);
+  if (!type || bytes.length < 20) return badRequest("Choose a JPEG, PNG, WebP or GIF");
+  const errors = [];
+  const tags = normalizeTagList(input?.tags ?? [], errors);
+  if (errors.length || tags.length > 60) return badRequest(errors[0] || "Use at most 60 tags");
+  const entry = await uploadMetadata(input, bytes, type, tags);
+  if (entry.collectionId && !await collectionRow(env, entry.collectionId)) return notFound("Collection not found");
+  const result = await insertReferences(env, [entry], storeImage);
+  if (result.skipped && entry.collectionId) {
+    await env.DB.prepare("INSERT OR IGNORE INTO collection_items (collection_id, image_id, added_at) VALUES (?, ?, ?)")
+      .bind(entry.collectionId, entry.id, nowIso()).run();
+  }
+  const image = await readImage(env, entry.id);
+  const members = await env.DB.prepare("SELECT collection_id FROM collection_items WHERE image_id = ?").bind(entry.id).all();
+  image.collection_ids = members.results.map(row => row.collection_id);
+  return json({ image, duplicate: !!result.skipped }, result.skipped ? 200 : 201);
+}
+
+async function handleEditReference(request, env, id) {
+  const image = await readImage(env, id);
+  if (!image) return notFound();
+  const input = await readJsonBody(request);
+  if (!input) return badRequest("Invalid JSON");
+  const ref = image.reference || { kind: "post" };
+  const editable = ref.kind === "upload";
+  const meta = parseMetadata({
+    ...ref, title: image.title, sourceUrl: image.post_url, ...input
+  });
+  const db = env.DB;
+  const statements = [];
+  if (editable) {
+    statements.push(db.prepare(`UPDATE images SET title = ?, visual_description = ?, author_handle = ?,
+      post_url = ? WHERE id = ?`).bind(meta.title, meta.title, meta.source || "My uploads", meta.sourceUrl, id));
+  }
+  // Source facts from imported posts and Atlas remain intact. Personal notes
+  // live alongside them and are never sent back to their original service.
+  if (ref.kind === "atlas") {
+    statements.push(db.prepare("UPDATE image_references SET notes = ? WHERE image_id = ?").bind(meta.notes, id));
+  } else {
+    statements.push(db.prepare(`INSERT INTO image_references(image_id, kind, source, category, sref, profile, prompt, notes)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(image_id) DO UPDATE SET source = excluded.source, category = excluded.category,
+      sref = excluded.sref, profile = excluded.profile, prompt = excluded.prompt, notes = excluded.notes`)
+      .bind(id, ref.kind, editable ? meta.source : "", meta.category, meta.sref, meta.profile, meta.prompt, meta.notes));
+  }
+  await db.batch(statements);
+  return json({ image: await readImage(env, id) });
+}
+
+async function handleSavedPrompts(request, env, id) {
+  const db = env.DB;
+  if (request.method === "GET") {
+    const { results } = await db.prepare("SELECT id, name, updated_at FROM saved_prompts ORDER BY updated_at DESC, id").all();
+    return json({ prompts: results });
+  }
+  if (request.method === "DELETE") {
+    const result = await db.prepare("DELETE FROM saved_prompts WHERE id = ?").bind(id).run();
+    return result.meta.changes ? json({ ok: true }) : notFound();
+  }
+  const { name, draft } = parseDraft(await readJsonBody(request));
+  const updated = nowIso();
+  const key = id || crypto.randomUUID();
+  if (id) {
+    const result = await db.prepare("UPDATE saved_prompts SET name = ?, draft = ?, updated_at = ? WHERE id = ?")
+      .bind(name, JSON.stringify(draft), updated, key).run();
+    if (!result.meta.changes) return notFound("Saved prompt not found");
+  } else {
+    await db.prepare("INSERT INTO saved_prompts (id, name, draft, updated_at) VALUES (?, ?, ?, ?)")
+      .bind(key, name, JSON.stringify(draft), updated).run();
+  }
+  return json({ prompt: { id: key, name, updated_at: updated } }, id ? 200 : 201);
+}
+
+async function routeReferences(request, env, pathname) {
+  if (pathname === "/api/atlas/import") {
+    if (request.method !== "POST") return methodNotAllowed("POST");
+    const auth = await requireIngestAuth(request, env);
+    if (auth instanceof Response) return auth;
+    const size = Number(request.headers.get("content-length"));
+    if (!size || size > 9 * 1024 * 1024) return json({ error: "Expected a batch up to 9 MB" }, 413);
+    const entries = readAtlasBatch((await readJsonBody(request))?.items);
+    await ensureCurationSchema(env);
+    return json(await insertReferences(env, entries, storeImage));
+  }
+  const edit = /^\/api\/images\/([^/]+)\/reference$/.exec(pathname);
+  const prompts = /^\/api\/prompts(?:\/([^/]+))?$/.exec(pathname);
+  if (!edit && !prompts && pathname !== "/api/references") return null;
+  const auth = await requireSessionAuth(request, env);
+  if (auth instanceof Response) return auth;
+  const methods = edit ? ["PATCH"] : prompts ? (prompts[1] ? ["GET", "PUT", "DELETE"] : ["GET", "POST"]) : ["POST"];
+  if (!methods.includes(request.method)) return methodNotAllowed(methods.join(", "));
+  await ensureCurationSchema(env);
+  if (request.method !== "GET" && request.headers.get("sec-fetch-site") === "cross-site") {
+    return json({ error: "Open the archive to make changes" }, 403);
+  }
+  if (edit) return handleEditReference(request, env, decodeSeg(edit[1]));
+  if (prompts) {
+    const id = prompts[1] && decodeSeg(prompts[1]);
+    if (prompts[1] && !id) return notFound();
+    if (id && request.method === "GET") {
+      const record = await env.DB.prepare("SELECT * FROM saved_prompts WHERE id = ?").bind(id).first();
+      return record ? json({ prompt: { ...record, draft: JSON.parse(record.draft) } }) : notFound();
+    }
+    return handleSavedPrompts(request, env, id);
+  }
+  return handleUpload(request, env);
+}
+
 
 // src/ingest.ts
 var CACHE_CONTROL = "private, max-age=31536000, immutable";
@@ -1217,7 +1345,7 @@ async function handleDeleteImage(env, id) {
     await env.DB.prepare("DELETE FROM collection_items WHERE image_id = ?").bind(id).run();
   } catch {}
   await env.DB.prepare("DELETE FROM images WHERE id = ?").bind(id).run();
-  await env.IMAGES_BUCKET.delete(row.r2_key);
+  if (row.r2_key) await env.IMAGES_BUCKET.delete(row.r2_key);
   return json({ ok: true, id });
 }
 
@@ -1366,7 +1494,7 @@ function renderLoginPage() {
       <section class="login-card">
         <p class="login-kicker">Private archive</p>
         <h1 class="wordmark">Contact<br>Sheet</h1>
-        <p class="login-copy">A catalogue of images saved from X. Enter the gallery passphrase to continue.</p>
+        <p class="login-copy">Your private library of images, style references and prompts. Enter the gallery passphrase to continue.</p>
         <form id="login-form">
           <label class="sr-only" for="username">Archive</label>
           <input id="username" name="username" type="text" value="contact-sheet" autocomplete="username" hidden>
@@ -1399,54 +1527,7 @@ function renderLoginPage() {
 function renderGalleryPage() {
   return shell(
     "Contact Sheet",
-    `<header class="top">
-      <div class="brand">
-        <h1 class="wordmark">Contact Sheet</h1>
-        <span class="count" id="count-badge"></span>
-      </div>
-      <nav class="views" id="view-switch" aria-label="View">
-        <button type="button" data-view="grid" aria-pressed="true">Grid</button>
-        <button type="button" data-view="map" aria-pressed="false">Map</button>
-        <button type="button" data-view="look" aria-pressed="false">Look</button>
-        <button type="button" data-view="content" aria-pressed="false">Content</button>
-        <button type="button" data-view="links" aria-pressed="false">Links</button>
-      </nav>
-      <div class="search">
-        <div class="qmode" role="group" aria-label="Search mode">
-          <button type="button" id="qm-words" aria-pressed="true">Words</button>
-          <button type="button" id="qm-pics" aria-pressed="false">Pictures</button>
-        </div>
-        <label class="sr-only" for="search">Search</label>
-        <input id="search" type="search" placeholder="Search the catalogue" autocomplete="off" spellcheck="false">
-        <kbd class="kbd" aria-hidden="true">/</kbd>
-      </div>
-      <div class="top-actions">
-        <div class="sortwrap viewwrap">
-          <span class="lbl" aria-hidden="true">View</span>
-          <button class="sortb" id="view-btn" type="button" aria-haspopup="menu" aria-expanded="false" aria-label="View layout">Grid</button>
-          <div class="sortmenu" id="view-menu" role="menu" hidden>
-            <button type="button" role="menuitemradio" data-layout="grid" aria-checked="true">Grid</button>
-            <button type="button" role="menuitemradio" data-layout="list" aria-checked="false">List</button>
-            <button type="button" role="menuitemradio" data-layout="cards" aria-checked="false">Cards</button>
-            <button type="button" role="menuitemradio" data-layout="headlines" aria-checked="false">Headlines</button>
-            <button type="button" role="menuitemradio" data-layout="moodboard" aria-checked="false">Moodboard</button>
-          </div>
-        </div>
-        <div class="sortwrap">
-          <span class="lbl" aria-hidden="true">Sort</span>
-          <button class="sortb" id="sort-btn" type="button" aria-haspopup="menu" aria-expanded="false" aria-label="Sort">Newest</button>
-          <div class="sortmenu" id="sort-menu" role="menu" hidden>
-            <button type="button" role="menuitemradio" data-sort="newest" aria-checked="true">Newest</button>
-            <button type="button" role="menuitemradio" data-sort="oldest" aria-checked="false">Oldest</button>
-            <button type="button" role="menuitemradio" data-sort="author" aria-checked="false">Author</button>
-            <button type="button" role="menuitemradio" data-sort="shuffle" aria-checked="false">Shuffle</button>
-          </div>
-        </div>
-        <button class="filters-btn" id="filters-btn" type="button" aria-controls="rail" aria-expanded="false">Filters<span class="badge" id="filters-badge" hidden>0</span></button>
-        <button class="ctl" id="theme-toggle" type="button">Dark</button>
-        <button class="ctl" id="sign-out" type="button">Sign out</button>
-      </div>
-    </header>
+    `${HEADER}
     <div class="layout">
       <aside class="rail" id="rail" aria-label="Filters">
         <div class="rail-head"><span>Filters</span><button class="ctl" id="rail-close" type="button" aria-label="Close filters">Close \xD7</button></div>
@@ -1457,7 +1538,7 @@ function renderGalleryPage() {
         <section class="rail-colls">
           <div class="rail-title">
             <h2>Collections</h2>
-            <div class="mode"><button type="button" id="coll-new-btn">+ New</button></div>
+            <div class="mode"><button type="button" id="coll-new-btn" aria-label="New collection" title="New collection">${icon("plus")}</button></div>
           </div>
           <form class="coll-new" id="coll-new" hidden>
             <input class="mini-input" name="name" maxlength="80" placeholder="Collection name" aria-label="New collection name" autocomplete="off">
@@ -1466,14 +1547,17 @@ function renderGalleryPage() {
           </form>
           <div class="rail-list" id="collection-list"></div>
         </section>
+        ${FACETS}
         <section>
           <div class="rail-title">
             <h2>Tags</h2>
             <div class="mode" role="group" aria-label="Tag match mode">
+              <button type="button" id="tag-search" aria-expanded="false" aria-label="Find tags" aria-controls="tag-find">${icon("search")}</button>
               <button type="button" id="mode-or" aria-pressed="false">Or</button>
               <button type="button" id="mode-and" aria-pressed="true">And</button>
             </div>
           </div>
+          <input class="author-find" id="tag-find" type="search" placeholder="Find a tag" aria-label="Filter tags" hidden>
           <div class="rail-list" id="tag-list"></div>
           <button class="more-toggle" id="tag-more" type="button" hidden>Show all</button>
         </section>
@@ -1491,9 +1575,10 @@ function renderGalleryPage() {
       </aside>
       <div class="scrim" id="scrim" hidden></div>
       <main class="content">
+        ${TOOLBAR}
         <div class="active-bar" id="active-bar" hidden>
           <div class="active-items" id="active-items" style="display:contents"></div>
-          <span class="showing" id="showing"></span>
+          <button type="button" class="showing mini-link" id="showing"></button>
         </div>
         <p class="status-line" id="status-line">Loading catalogue\u2026</p>
         <div id="grid-wrap">
@@ -1542,16 +1627,18 @@ function renderGalleryPage() {
         <span class="lb-count" id="lightbox-count"></span>
         <button class="lb-btn lb-prev" id="lightbox-prev" type="button" aria-label="Previous">\u2190</button>
         <img id="lightbox-image" alt="">
+        <p id="lightbox-no-preview" hidden>Preview unavailable</p>
         <button class="lb-btn lb-next" id="lightbox-next" type="button" aria-label="Next">\u2192</button>
-        <button class="lb-btn lb-close" id="lightbox-close" type="button" aria-label="Close">\xD7</button>
+        <button class="lb-btn lb-close" id="lightbox-close" type="button" aria-label="Close">${icon("close")}</button>
       </div>
       <aside class="lb-drawer" aria-label="Image details">
-        <button class="lb-drawer-toggle" id="lb-sheet-toggle" type="button">Details</button>
+        <button class="lb-drawer-toggle" aria-expanded="true" id="lb-sheet-toggle" type="button">Details</button>
         <div class="lb-drawer-body" id="lb-drawer-body">
         <button class="lb-like" id="lb-like" type="button" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 20.2 4.6 12.9a4.6 4.6 0 0 1 0-6.5 4.6 4.6 0 0 1 6.5 0l.9.9.9-.9a4.6 4.6 0 0 1 6.5 0 4.6 4.6 0 0 1 0 6.5Z"/></svg><span class="lbl-t">Like</span><kbd aria-hidden="true">L</kbd></button>
         <h2 id="lightbox-title"></h2>
         <p class="lb-meta" id="lightbox-meta"></p>
         <p class="lb-desc" id="lightbox-desc"></p>
+        ${DETAIL}
         <div class="lb-block">
           <span class="lb-label">Tags</span>
           <div class="lb-tags" id="lightbox-tags"></div>
@@ -1600,7 +1687,8 @@ function renderGalleryPage() {
       </form>
       <span class="inline-err"></span>
     </div>
-    <datalist id="tag-options"></datalist>`,
+    <datalist id="tag-options"></datalist>
+    ${DIALOGS}`,
     UI_JS
   );
 }
@@ -1711,12 +1799,15 @@ var index_default = {
         return new Response(null, { status: 204 });
       }
       if (pathname.startsWith("/api/")) {
+        const references = await routeReferences(request, env, pathname);
+        if (references) return references;
         const curated = await routeCuration(request, env, pathname);
         if (curated) return curated;
         return notFound();
       }
       return html(renderLoginPage(), 404);
     } catch (error) {
+      if (error instanceof InputError) return badRequest(error.message);
       const message = error instanceof Error ? error.message : "Unknown error";
       console.error(JSON.stringify({ message: "unhandled error", error: message, path: pathname }));
       return json({ error: "Internal server error" }, 500);

@@ -1,17 +1,24 @@
 # AGENTS.md — Contact Sheet context guide
 
-This file is the shared context for any coding assistant (Claude Code, Cursor, Codex, Gemini, Copilot, etc.) working in this repository. Everything below is derived from `worker.js`, `schema.sql` and `scripts/rebuild_visual_index.py`; when in doubt, the code wins. Keep this file current when behaviour changes.
+This file is the shared context for any coding assistant (Claude Code, Cursor, Codex, Gemini, Copilot, etc.) working in this repository. Everything below is derived from `worker.js`, `lib/`, `ui/`, `schema.sql` and `scripts/`; when in doubt, the code wins. Keep this file current when behaviour changes.
 
 ## 1. What this is
 
-Contact Sheet is a **private, single-owner visual reference gallery**: one Cloudflare Worker (`worker.js`, ES module, no build step) + one D1 database (`DB`) + one R2 bucket (`IMAGES_BUCKET`). The Worker serves the HTML/CSS/JS, the JSON API, and the images. There is exactly one gallery passphrase, one HMAC-signed session cookie, and one bearer `INGEST_TOKEN` for automation.
+Contact Sheet is a **private, single-owner library for social posts, uploaded images, SREF Atlas references and saved prompts**: one Cloudflare Worker (`worker.js`, ES module, no build step) + one D1 database (`DB`) + one R2 bucket (`IMAGES_BUCKET`). The Worker serves the HTML/CSS/JS, the JSON API, and the images. There is exactly one gallery passphrase, one HMAC-signed session cookie, and one bearer `INGEST_TOKEN` for automation.
 
 ## 2. Repository layout
 
 ```
 worker.js                      # Worker entry: crypto, http, auth, gallery, curation, ingest, media, pages, router
-ui/gallery.js, ui/styles.js     # browser script and styles, inlined by the Worker
-schema.sql                     # D1 schema (images + FTS5 + triggers, collections, collection_items, indexes)
+lib/references.js, library.js   # shared validation, reference schema, storage and import batches
+ui/gallery.js, ui/styles.js     # inline script and styles assembled from the other UI modules
+ui/shell.js, ui/dialogs.js      # header, gallery controls, lightbox and dialogs
+ui/library.js, ui/selection.js  # catalogue, filters, multi-select, contact sheets and collections
+ui/upload.js                    # paste, drop, upload and edit
+ui/composer.js, ui/prompt.js    # style extraction, draft assembly, saving and copying
+scripts/import-atlas.mjs        # private export preflight and resumable import
+tests/*.mjs                     # browser logic, Worker, SQLite, storage and CLI tests
+schema.sql                     # D1 schema (images + FTS5 + triggers, curation, references, prompts, indexes)
 wrangler.toml.example          # template; real wrangler.toml is git-ignored
 scripts/rebuild_visual_index.py# thumbnails, sprites, CLIP embeddings, visual index, upload to R2 via the Worker
 scripts/requirements.txt       # numpy, pillow, onnxruntime, scikit-learn>=1.5
@@ -19,12 +26,12 @@ README.md                      # user-facing overview, setup, roadmap
 AGENTS.md / CLAUDE.md          # this guide / pointer to it
 ```
 
-`worker.js` is a bundled artefact whose sections are marked with `// src/<name>.ts` comments (`crypto`, `http`, `auth`, `gallery`, `curation`, `ingest`, `media`, `ui-css`, `pages`, `index`). The browser script in `ui/gallery.js` is a raw template literal. Use ordinary JavaScript escapes inside it. The styles in `ui/styles.js` use a regular template literal. Wrangler bundles both imports without a separate build step.
+`worker.js` retains the original bundle’s section markers with `// src/<name>.ts` comments (`crypto`, `http`, `auth`, `gallery`, `curation`, `ingest`, `media`, `ui-css`, `pages`, `index`). The browser script in `ui/gallery.js` is a raw template literal. Use ordinary JavaScript escapes inside it. The styles in `ui/styles.js` use a regular template literal. Keep the inline browser modules as raw JavaScript strings. Wrangler bundles all imports without a separate build step.
 
 ### Verification commands
 
 ```bash
-node --check worker.js                                   # syntax of the Worker
+npm run check                                            # Node 22.13+ built-ins, no credentials
 python3 -m py_compile scripts/rebuild_visual_index.py    # syntax of the script
 npx wrangler deploy --dry-run                            # bundle/config check (needs wrangler.toml)
 npx wrangler d1 execute <DB_NAME> --local --file=schema.sql && npx wrangler dev   # local run
@@ -38,13 +45,16 @@ git grep -n -i -E 'workers[.]dev|secrets[.]json|database_id *= *"[0-9a-f]{8}-|Be
 
 Also grep for your own account ID, handles, e-mail addresses, live hostnames and absolute local paths (home or project directories) before pushing.
 
-## 3. Constants and limits (from `worker.js`)
+## 3. Constants and limits
 
 | Name | Value | Meaning |
 | --- | --- | --- |
 | `SESSION_COOKIE` | `cs_session` | HttpOnly; Secure; SameSite=Lax; Path=/ |
 | `SESSION_MAX_AGE` | 30 days | cookie `Max-Age` and token `exp` |
 | `PAGE_SIZE` / `MAX_PAGE_SIZE` | 48 / 96 | `GET /api/images` default and maximum `limit` |
+| `MAX_ATLAS_BATCH` / `MAX_PREVIEW_BYTES` | 20 / 256 KiB | one import request / each lossy WebP |
+| `MAX_PROMPT_REFS` | 24 | distinct images in the builder |
+| Gallery upload | 50 images per selection | individual POST requests, 20 MiB each |
 | `MAX_INGEST_BATCH` | 50 | max `items` per `POST /api/ingest` |
 | `INGEST_CONCURRENCY` | 8 | parallel fetch/store workers inside one ingest call |
 | `MAX_IMAGE_BYTES` | 20 MiB (20 × 1024 × 1024) | cap on fetched or base64 image bytes |
@@ -67,8 +77,8 @@ Token format: `base64url(JSON{v:1, iat, exp})` + `.` + `base64url(HMAC-SHA256(se
 Three auth modes are used by routes:
 
 - **gallery** (`requireGalleryAuth`): session **or** ingest bearer. Read-only gallery data and media.
-- **session** (`requireSessionAuth`): session cookie **only**. Curation (likes, tags, collections).
-- **ingest** (`requireIngestAuth`): bearer **only**. Ingest, delete, visual-asset upload.
+- **session** (`requireSessionAuth`): session cookie **only**. Curation, user uploads, notes and all saved prompt routes.
+- **ingest** (`requireIngestAuth`): bearer **only**. Social ingest, Atlas import, image deletion and visual-asset upload.
 
 Login (`handleLogin`): if `GALLERY_PASSPHRASE_HASH` is set it is verified as `pbkdf2_sha256:<iterations>:<salt_hex>:<key_hex>`; otherwise the legacy plaintext `GALLERY_PASSPHRASE` is compared in constant time. If neither is set, or `SESSION_SECRET` is missing, login returns `500 {"error":"Server is not configured"}`.
 
@@ -96,16 +106,20 @@ All JSON responses carry `content-type: application/json; charset=utf-8` and `ca
 | GET | `/api/authors` | gallery | `{authors:[{handle,count}]}`. |
 | GET | `/api/years` | gallery | `{years:[{year,count}]}` from `substr(post_date,1,4)`, newest first. |
 | GET | `/api/stats` | gallery or ingest | `{total_images,total_tags,total_authors,latest_post_date,total_liked,total_collections}`. |
-| GET | `/api/catalogue` | gallery | **Unpaged** full catalogue used by the UI at boot: `{collections:[…], images:[{id,title,visual_description,topic_tags,author_handle,post_text,post_url,r2_key,width,height,post_date,media_url,liked,liked_at,collection_ids}]}` ordered `post_date DESC, created_at DESC, id DESC`. |
+| GET | `/api/catalogue` | gallery | One unpaged response `{collections, visual, pictures, images}` streamed from D1 in 500-row chunks, ordered by `post_date DESC, created_at DESC, id DESC`. Each image includes `collection_ids`. The two booleans indicate an optional visual index and CLIP manifest in R2. |
 
-Image object shape (`toGalleryImage`): `id, title, visual_description, topic_tags[], author_handle, post_text, post_url, image_url, r2_key, content_type, width, height, post_date, created_at, media_url ("/media/<r2_key>"), liked (bool), liked_at (ISO or null)`.
+Image object shape (`toGalleryImage`): `id, title, visual_description, topic_tags[], author_handle, post_text, post_url, image_url, r2_key, content_type, width, height, post_date, created_at, media_url ("/media/<r2_key>" or null), reference, liked (bool), liked_at (ISO or null)`. The full catalogue omits `image_url` and `content_type`. An untouched social post has `reference: null`. Other entries carry `{kind, atlasId, source, collection, category, imageCount, sref, profile, prompt, notes}`. The reference’s source collection is distinct from personal collection memberships.
 
-FTS query construction (`toFtsQuery`): whitespace-split, strip `" * ^ : ( )`, wrap each token as `"token"*`, join with spaces (implicit AND, prefix match). Tag filters use `EXISTS (SELECT 1 FROM json_each(images.topic_tags) WHERE LOWER(value) = LOWER(?))` (AND) or `IN (...)` (OR).
+FTS query construction (`toFtsQuery`): whitespace-split, strip `" * ^ : ( )`, wrap each token as `"token"*`, join with spaces (implicit AND, prefix match). The query also searches a literal substring of the joined reference fields, including notes. Tag filters use `EXISTS (SELECT 1 FROM json_each(images.topic_tags) WHERE LOWER(value) = LOWER(?))` (AND) or `IN (...)` (OR).
 
 ### Curation (session cookie only)
 
 | Method | Path | Notes |
 | --- | --- | --- |
+| POST | `/api/references` | Multipart `file` plus JSON string `metadata`. Required title, optional tags, notes, source, sourceUrl, category, prompt, sref, profile, dimensions and collectionId. Returns `{image, duplicate}`. Repeated uploads can add a collection membership without overwriting edits. |
+| PATCH | `/api/images/:id/reference` | Edit uploaded details, attach notes and style metadata to an old post, or update only personal notes on an Atlas record. Returns `{image}`. |
+| GET / POST | `/api/prompts` | List summaries newest first, or create a named `{name,draft}`. Draft fields are `ids, subject, sref, profile, weight, ratio, extra`. |
+| GET / PUT / DELETE | `/api/prompts/:id` | Read, update or delete one named draft. Deleting a draft leaves the images in place. |
 | POST | `/api/images/:id/like` | Optional body `{"liked": true\|false}`; empty body toggles. `{id, liked, liked_at, total_liked}`. `404` if unknown. |
 | PATCH / PUT | `/api/images/:id/tags` | Body either `{"topic_tags":[…]}` (replace) or `{"add":[…],"remove":[…]}`. Tags normalised (lower-case, collapsed whitespace, ≤ 40 chars, deduplicated, ≤ 60 total). `{id, topic_tags, total_tags}`. |
 | GET | `/api/collections` | `{collections:[{id,name,description,created_at,updated_at,image_count}]}` ordered by name (NOCASE). |
@@ -122,6 +136,7 @@ Every curation route awaits `ensureCurationSchema(env)` first (see §6).
 
 | Method | Path | Notes |
 | --- | --- | --- |
+| POST | `/api/atlas/import` | `{items}` with source metadata plus `previewBase64` or an explicit `previewMissing: true`. Returns `{inserted, repaired, skipped}`. Replays only fill missing previews. See the README for the local preflight and remote opt-in. |
 | POST | `/api/check-existing` | `{"items":[{post_url,image_url},…]}` → `{existing:[{post_url,image_url}]}`; queried in D1 batches of 50. |
 | POST | `/api/ingest` | `{"items":[…≤50], "upsert"?: boolean}` → `{inserted, updated, skipped, errors:[{post_url,image_url,error}]}`. Details below. |
 | DELETE | `/api/images/:id` | Removes collection memberships, the D1 row (FTS trigger keeps the index in sync) and the R2 object. `{ok:true,id}`. |
@@ -149,20 +164,21 @@ Content types are taken from the R2 object, falling back on extension (`.json`, 
 - `images_fts`: FTS5 **external-content** table (`content='images'`, `content_rowid='rowid'`) over `title, visual_description, topic_tags, author_handle, post_text`, kept in sync by triggers `images_ai` (insert), `images_ad` (delete) and `images_au` (update = delete + insert). If rows are ever modified outside SQL triggers (e.g. a bulk import tool), run `INSERT INTO images_fts(images_fts) VALUES('rebuild');`.
 - `collections`: `id TEXT PK, name, description default '', created_at, updated_at` with `UNIQUE INDEX … (name COLLATE NOCASE)`.
 - `collection_items`: `PRIMARY KEY (collection_id, image_id)`, `added_at`, index on `image_id`. No foreign keys — deletes are done explicitly in the Worker.
-- **Idempotent runtime migration**: `ensureCurationSchema(env)` (cached per isolate; the cache is cleared if it throws) runs `PRAGMA table_info(images)`, adds `liked` / `liked_at` if absent (tolerating "duplicate column"), and `CREATE … IF NOT EXISTS` the collections tables and indexes. It is invoked by every curation route and by `/api/catalogue`, `/api/stats`, and `DELETE /api/images/:id`. It does **not** create `images` or the FTS table, so a fresh environment must have `schema.sql` applied first.
+- `image_references` has one row per attached reference. `image_id` is a cascading foreign key and `atlas_id` is unique. IDs for Atlas entries use `atlas-` plus the original ID, uploads use `upload-` plus the SHA-256 of the file. Both put their ID in `image_url`. Atlas dates are empty strings because the source has no post date. An empty R2 key denotes a missing preview. Preserve raw prompts and never download the attribution URL during reference import.
+- `saved_prompts` stores the name, validated draft JSON and update time. Deleting an image does not erase a saved draft. Keep the text editable if an image is absent.
+- `idx_catalogue_order` supports the tuple cursor. Keep `lib/references.js` and `schema.sql` in sync. Image and reference rows are inserted together with `DB.batch`. Check D1 before cleaning up staged R2 files after an ambiguous failure.
+- **Idempotent runtime migration**: `ensureCurationSchema(env)` (cached per isolate; the cache is cleared if it throws) runs `PRAGMA table_info(images)`, adds `liked` / `liked_at` if absent (tolerating "duplicate column"), and `CREATE … IF NOT EXISTS` the collections, reference and prompt tables and indexes. It runs before catalogue and image reads, reference imports, curation, stats and image deletion. It does **not** create `images` or the FTS table, so a fresh environment must have `schema.sql` applied first.
 - Everything in `schema.sql` is `IF NOT EXISTS`; re-applying it is safe.
 
 ## 7. Browser UI (in `UI_JS`) — behaviour to preserve
 
-- Boot: `Promise.all` of `/api/catalogue`, `/api/tags`, `/api/authors`, `/api/years`, and `/visual/index.json` (optional; failure degrades gracefully). Filtering/sorting then happens client-side on the full catalogue.
-- **Views** (`#view-switch`): `grid | map | look | content | links`. The last four render on `<canvas id="vis-canvas">` from sprite sheets and need `visual/index.json`.
-- **Layouts** (`#view-menu`, persisted in `localStorage["cs-layout"]`): `grid` (justified rows, target row height 180/220/255 px by width, tiles absolutely positioned, `object-fit: contain`), `list`, `cards`, `headlines`, `moodboard` (CSS multi-column).
-- **Sort**: `newest | oldest | author | shuffle` (seeded client-side; a new seed each time Shuffle is chosen).
-- **Search modes**: *Words* calls `/api/images?limit=96&page=1&q=…` and falls back to a client-side substring match on failure; *Pictures* runs `new Worker("/clip/worker.js")`.
-- **Rail**: Library (All / ♥ Liked), Collections (create, rename, delete, filter), Tags (And/Or, "Show all"), Years, Authors (with a find box). Off-canvas drawer below 900 px.
-- **Lightbox**: like (`L`), editable tags with suggestions, collection membership, visual traits + similar images (from `links`), post text, "View on X ↗" link in a separate non-scrolling footer. `Esc` closes, `←`/`→` navigate, `/` focuses search.
-- Thumbnails load from `/thumb/<id>.jpg` and fall back to `media_url` on error.
-- Theme: `localStorage["cs-theme"]`, applied in an inline `<script>` in `<head>` before paint; default light.
+- Initial load uses `/api/catalogue`. Derive facets from the full list in memory. `/#atlas` opens the Atlas and `/#ref=<id>` opens an item using the original Atlas ID or the gallery ID. A library containing only Atlas entries opens there by default.
+- The view menu keeps Grid, List, Cards, Headlines and Moodboard. Grid justifies rows at natural aspect ratios. Persist layout in `cs-layout` and theme in `cs-theme`. Light is the default.
+- Only show the Map, Look, Content and Links canvas views when `visual/index.json` loads successfully. Reveal Pictures search when R2 has `clip/manifest.json`. The CLIP worker uses `/clip/worker.js`. Browsing and Words search work without either asset. Atlas previews load directly from private media. Indexed thumbnails fall back to the media URL.
+- Words search matches all query terms across the catalogue, including prompt snippets, codes, profiles and notes. Sort by newest, oldest, author or seeded shuffle. The sidebar covers library, collections, source, category, tags and applicable years or authors. Suggestions are global while tag counts follow the active library, source and category. Below 900 px use the filter drawer.
+- The lightbox retains likes, tags, collection editing, source link and optional visual traits and neighbours. Preserve arrow navigation, Escape, `L` to like, `/` and Cmd/Ctrl K to search. Only copy original snippets verbatim. Compose edited prompts on a separate draft. Never interpolate private image URLs or notes into prompts.
+- Selection persists across filters and regular layouts. Limit to 500 images per selection and 24 distinct references per prompt. Collection inserts use batches of 80. Print only selected images and titles, with no hidden gallery controls or notes. Keep print presentation independent of the theme.
+- File selection supports drop, paste and browse. After partial failure leave only failed uploads queued. Use native modal dialogs and ignore gallery shortcuts while a dialog is open. Prompt copy and save are separate actions. Keep pasted flags, editable codes and saved text intact.
 
 ### Picture-search Web Worker protocol
 
@@ -189,7 +205,7 @@ The page sends `{type:"load"}` once, then `{type:"query", q, top: 300}` per sear
 - **CSP** (set in `html()` for every HTML response) — any new feature must fit inside it:
   `default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; script-src 'self' 'unsafe-inline'; worker-src 'self' blob:; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`
   plus `x-frame-options: DENY`, `referrer-policy: no-referrer`, `x-content-type-options: nosniff`, `cache-control: no-store`, and `<meta name="robots" content="noindex, nofollow">`. No third-party scripts, analytics, CDNs or cross-origin fetches.
-- **Lightbox drawer is a flex column**: `.lb-drawer-body` scrolls (`flex: 1 1 auto; overflow-y: auto`), `.lb-drawer-foot` (the "View on X" button) is `flex: 0 0 auto` with a top hairline — it must never overlap the body. Below 900 px the lightbox stacks vertically with a collapsible "Details" sheet (`.sheet-collapsed`) and honours `env(safe-area-inset-bottom)`.
+- **Lightbox drawer is a flex column**: `.lb-drawer-body` scrolls (`flex: 1 1 auto; overflow-y: auto`), `.lb-drawer-foot` (the source link) is `flex: 0 0 auto` with a top hairline — it must never overlap the body. Below 900 px the lightbox stacks vertically with a collapsible "Details" sheet (`.sheet-collapsed`) and honours `env(safe-area-inset-bottom)`.
 - **Clean touch thumbnails**: on `(max-width: 640px), (hover: none)` the hover tool pills are hidden on Grid and Moodboard; only a small white heart with a drop shadow shows on liked tiles, and it is non-interactive. Captions show permanently on `(hover: none)` devices.
 - Reduced motion is respected (`prefers-reduced-motion: reduce` disables tile/rail transitions).
 - Copy is en-GB (`Colour`, `catalogue`).
@@ -198,15 +214,15 @@ The page sends `{type:"load"}` once, then `{type:"query", q, top: 300}` per sear
 
 - Visually driven **still images only**: photography, illustration, painting, 3-D renders, collage, typography, product, architecture, interiors, landscape, diagrams and drawing sets where the visual is the point.
 - **Exclude**: screenshots of text, email, chat, documents or terminals; GitHub repository cards and similar link previews; text-only slides; memes whose content is only the caption; video frames unless the frame itself is the reference.
-- Every item needs an honest `visual_description` (what is literally in the frame) and a small set of lower-case `topic_tags`; tags are for retrieval, not commentary.
-- One R2 object per image; multi-image posts are separate rows that share `post_url` (carousel grouping is a roadmap item).
+- For curated posts, provide an honest `visual_description` and a small set of lower-case `topic_tags`. Uploads use the title, Atlas imports use source category and title, and the importer preserves the supplied tags after normalisation. Generally, tags are for retrieval, not commentary.
+- Use a separate row for each image in a social post. An Atlas preview can itself be a mosaic. Store the supplied preview once with its source image count.
 
 ## 10. Deployment safety checklist
 
-1. `node --check worker.js` passes.
+1. `npm run check` passes.
 2. `wrangler.toml` still declares **all three** of: `[[d1_databases]] binding = "DB"`, `[[r2_buckets]] binding = "IMAGES_BUCKET"`, and `main = "worker.js"`. Never deploy with a binding removed — the Worker has no fallbacks and every request will 500.
 3. Secrets `GALLERY_PASSPHRASE_HASH`, `SESSION_SECRET`, `INGEST_TOKEN` exist in the target environment (`wrangler secret list`). Uploading a Worker does not delete secrets, but a new environment name starts with none.
-4. On a **fresh** database apply `schema.sql` in full before the first request (`wrangler d1 execute <DB> --remote --file=schema.sql`). The runtime migration only covers likes and collections.
+4. On a **fresh** database apply `schema.sql` in full before the first request (`wrangler d1 execute <DB> --remote --file=schema.sql`). The runtime migration requires the base images and FTS schema.
 5. After schema changes, re-run `schema.sql` (it is idempotent) and, if FTS columns changed, rebuild the FTS index.
 6. After an ingest or tag edit that should be reflected in the canvases, re-run `scripts/rebuild_visual_index.py`; dynamic keys refresh within 60 s, everything else is content-addressed by filename and uploaded only when its SHA-256 changes.
 7. Verify with `GET /api/auth/me` (bearer) and `GET /api/stats` before announcing a deploy.
@@ -217,7 +233,6 @@ The page sends `{type:"load"}` once, then `{type:"query", q, top: 300}` per sear
 - `readFilters` validates `year` with `/^d{4}$/` (missing backslash), so the server-side `year` filter never matches and is ignored. The UI filters years client-side from the catalogue, so users are unaffected. Fixing it is a one-character change but should ship as its own PR with a test.
 - `.tile img { opacity: 1 !important; }` near the end of `UI_CSS` overrides the fade-in defined earlier; it is intentional (prevents blank tiles when `onload` is missed).
 - `GET /api/stats` checks gallery auth and then ingest auth, but gallery auth already accepts the ingest bearer; the second check is redundant but harmless.
-- The sign-in copy currently says "A catalogue of images saved from X"; updating it is part of the source-filter roadmap item.
 - `GALLERY_PASSPHRASE` (plaintext) still works when `GALLERY_PASSPHRASE_HASH` is unset; it is legacy and due for removal.
 
 ## 12. Security invariants
@@ -228,5 +243,5 @@ The page sends `{type:"load"}` once, then `{type:"query", q, top: 300}` per sear
 - Keep the constant-time comparisons (`timingSafeEqualString`) for token and hash checks; keep PBKDF2 ≥ 10 000 iterations.
 - Keep the CSP and security headers; do not add `unsafe-eval`, remote script sources or wildcard `connect-src`.
 - Keep path sanitisation in `decodeKey` / `handleVisualAsset` / `handleVisualUpload` (prefix allow-lists, `..` rejection) when touching media routes.
-- The script reads its configuration only from `CONTACT_SHEET_*` environment variables (or an explicitly pointed-to, git-ignored secrets JSON); never reintroduce hard-coded URLs, paths or tokens.
+- The visual-index script reads its configuration only from `CONTACT_SHEET_*` environment variables (or an explicitly pointed-to, git-ignored secrets JSON); never reintroduce hard-coded URLs, paths or tokens. Keep private Atlas directories, exports, screenshots and images outside the repository. Use synthetic fixtures for tests.
 - Commit messages must be free of personal handles, emails, hostnames and secrets, just like the tree.
